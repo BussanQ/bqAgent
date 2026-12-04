@@ -1581,7 +1581,7 @@ func (model Model) speedLabel() string {
 		speed = model.metrics.TokensPerSecond
 	}
 	if speed > 0 && !math.IsNaN(speed) && !math.IsInf(speed, 0) {
-		return fmt.Sprintf("%.1f tok/s", speed)
+		return fmt.Sprintf("≈%.1f tok/s", speed)
 	}
 	return "TPS —"
 }

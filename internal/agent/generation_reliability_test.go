@@ -71,6 +71,10 @@ func TestGenerationMetricsStreamingReliability(t *testing.T) {
 	}{
 		{name: "paced", offsets: ms(0, 250, 500, 750, 1000, 1250), output: 1001, want: 800},
 		{name: "paced_high_rate", offsets: ms(0, 250, 500, 750, 1000, 1250), output: 5001, want: 4000},
+		// 260 generated tokens over equally dense Chinese text. The first
+		// 46 arrived before the timed window, leaving 214 tokens in five seconds.
+		{name: "batched_first_chinese_chunk", offsets: ms(0, 2500, 5000), chunks: []string{strings.Repeat("天", 92), strings.Repeat("空", 214), strings.Repeat("蓝", 214)}, output: 260, want: 42.8},
+		{name: "large_first_chunk_one_more_token", offsets: ms(0, 1000), chunks: []string{strings.Repeat("x", 1000), "!"}, output: 100, want: 1},
 		{name: "single_update", offsets: ms(0), output: 1001},
 		{name: "two_updates_over_min_window", offsets: ms(0, 1000), output: 1001, want: 1000},
 		{name: "same_tick", offsets: ms(0, 0, 0, 0, 0, 0), output: 1001},
@@ -337,15 +341,14 @@ func TestSpeedCountsReasoningAndToolArgumentDeltas(t *testing.T) {
 		t.Fatal(err)
 	}
 	metrics := collector.metricsFor(message.FinalContent())
-	if want := 300 / 3.0; math.Abs(metrics.TokensPerSecond-want) > 1e-6 {
+	if want := 291 / 3.0; math.Abs(metrics.TokensPerSecond-want) > 1e-6 {
 		t.Fatalf("TPS = %v, want %v", metrics.TokensPerSecond, want)
 	}
 	// TTFT is still measured to the first visible text, not to reasoning.
 	if metrics.FirstTokenLatency != 3100*time.Millisecond {
 		t.Fatalf("TTFT = %s, want 3.1s", metrics.FirstTokenLatency)
 	}
-	// The live estimate during reasoning already equals the final rate here,
-	// so identical values collapse into one event.
+	// Completion reconciles the live estimate with the usage-based rate.
 	if len(events) == 0 || events[0] <= 0 || events[len(events)-1] != metrics.TokensPerSecond {
 		t.Fatalf("live events = %v, final = %v", events, metrics.TokensPerSecond)
 	}
@@ -379,8 +382,8 @@ func TestSpeedExcludesHiddenReasoningFromShortToolCall(t *testing.T) {
 	if _, err := client.CreateChatCompletionStream(ctx, testModel, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	// (430-310-1) tokens over the 1.1s window; counting hidden reasoning gave ~390.
-	if want := 119 / 1.1; len(events) == 0 || math.Abs(events[len(events)-1]-want) > 1e-6 {
+	// 120 visible tokens in 12 equal chunks, with 11 inside the window.
+	if want := 110 / 1.1; len(events) == 0 || math.Abs(events[len(events)-1]-want) > 1e-6 {
 		t.Fatalf("live events = %v, want final %v", events, want)
 	}
 }
@@ -417,7 +420,7 @@ func TestSpeedKeepsUsageWhenTextEstimateUndercounts(t *testing.T) {
 		{name: "hidden_reasoning_reported", usage: TokenUsage{CompletionTokens: 411, ReasoningTokens: 300}, hidden: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			// 11 deltas of 12 ASCII chars over 1.1s: estimate 33 tokens, usage 110.
+			// 11 deltas of 12 ASCII chars over 1.1s: estimate 33 tokens, usage assigns about 102 to the window.
 			stub := &reasoningThenTextClient{clock: time.Unix(1, 0), steps: 12, toolArguments: true, hiddenReasoning: test.hidden, chunk: "#$%^&*~`|<>!", usage: test.usage}
 			var events []float64
 			ctx := WithLiveSpeed(context.Background(), func(speed float64) { events = append(events, speed) })
@@ -425,7 +428,7 @@ func TestSpeedKeepsUsageWhenTextEstimateUndercounts(t *testing.T) {
 			if _, err := client.CreateChatCompletionStream(ctx, testModel, nil, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if want := 110 / 1.1; len(events) == 0 || math.Abs(events[len(events)-1]-want) > 1e-6 {
+			if want := 102 / 1.1; len(events) == 0 || math.Abs(events[len(events)-1]-want) > 1e-6 {
 				t.Fatalf("live events = %v, want final %v from usage", events, want)
 			}
 		})
@@ -441,8 +444,8 @@ func TestSpeedTreatsReasoningSummaryAsHiddenReasoning(t *testing.T) {
 		usage TokenUsage
 		want  float64
 	}{
-		// Reported reasoning is excluded: (1101-1000-1)/2s.
-		{name: "reasoning_tokens_reported", usage: TokenUsage{CompletionTokens: 1101, ReasoningTokens: 1000}, want: 50},
+		// Exclude the 1000 hidden tokens and the first chunk (about 5 tokens).
+		{name: "reasoning_tokens_reported", usage: TokenUsage{CompletionTokens: 1101, ReasoningTokens: 1000}, want: 48},
 		// Unreported: only the streamed estimate, 19 deltas of 40 chars + "done".
 		{name: "reasoning_tokens_unreported", usage: TokenUsage{CompletionTokens: 1101}, want: (19*40 + 4) / 4.0 / 2},
 	} {

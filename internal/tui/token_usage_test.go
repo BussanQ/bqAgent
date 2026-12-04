@@ -101,7 +101,7 @@ func TestStatusShowsLiveSpeedAndKeepsItAfterCancel(t *testing.T) {
 		t.Fatalf("before any sample = %q", got)
 	}
 	model.handleTurnEvent(turnEvent{sequence: model.sequence, kind: "speed", speed: 42.36})
-	if got := model.renderStatus(200); !strings.Contains(got, "42.4 tok/s") {
+	if got := model.renderStatus(200); !strings.Contains(got, "≈42.4 tok/s") {
 		t.Fatalf("running status = %q", got)
 	}
 	model.active.cancelled = true
@@ -109,7 +109,7 @@ func TestStatusShowsLiveSpeedAndKeepsItAfterCancel(t *testing.T) {
 	model.handleTurnEvent(turnEvent{sequence: model.sequence, kind: "speed", speed: 1})
 	model.handleTurnEvent(turnEvent{sequence: model.sequence, kind: "done", err: context.Canceled})
 	first := model.renderStatus(200)
-	if !strings.Contains(first, "42.4 tok/s") {
+	if !strings.Contains(first, "≈42.4 tok/s") {
 		t.Fatalf("cancelled status must keep the last sample: %q", first)
 	}
 	if second := model.renderStatus(200); second != first {
@@ -124,7 +124,7 @@ func TestStatusShowsLiveSpeedAndKeepsItAfterCancel(t *testing.T) {
 
 func TestFinalSpeedOverridesLiveSample(t *testing.T) {
 	model := Model{liveSpeed: 10, metrics: &GenerationMetrics{TokensPerSecond: 12.5}}
-	if got := model.speedLabel(); got != "12.5 tok/s" {
+	if got := model.speedLabel(); got != "≈12.5 tok/s" {
 		t.Fatalf("speedLabel = %q", got)
 	}
 }

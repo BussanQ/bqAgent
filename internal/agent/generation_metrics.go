@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"log"
+	"math"
 	"sync"
 	"time"
 
@@ -33,16 +35,25 @@ type TurnCacheMetrics struct {
 
 type generationMetricsContextKey struct{}
 
+type generationLogKey struct{}
+
+// WithGenerationSpeedLog records the numerator and clock window of each completed
+// stream in the caller's diagnostic log. No model output is logged.
+func WithGenerationSpeedLog(ctx context.Context, logger *log.Logger) context.Context {
+	return context.WithValue(ctx, generationLogKey{}, logger)
+}
+
 type generationCandidate struct {
-	content             string
-	firstTokenLatency   time.Duration
-	promptTokens        int
-	cachedPromptTokens  int
-	cacheUsageAvailable bool
-	completionTokens    int
-	reasoningTokens     int
-	generationDuration  time.Duration
-	streamUpdates       int
+	content                 string
+	firstTokenLatency       time.Duration
+	promptTokens            int
+	cachedPromptTokens      int
+	cacheUsageAvailable     bool
+	completionTokens        int
+	reasoningTokens         int
+	generationDuration      time.Duration
+	firstOutput, lastOutput time.Time
+	streamUpdates           int
 	// reasoningStreamed is set when reasoning deltas arrived inside the
 	// window, so reasoning tokens were generated within it.
 	reasoningStreamed bool
@@ -51,7 +62,8 @@ type generationCandidate struct {
 	hiddenReasoning bool
 	// observedTokens estimates the output actually streamed inside the
 	// window (deltas after the first), from text length.
-	observedTokens float64
+	observedTokens   float64
+	firstChunkTokens float64
 }
 
 // minSpeedWindow is the shortest first-to-last-delta window a rate is taken
@@ -71,7 +83,7 @@ func (candidate generationCandidate) reliableStream() bool {
 	return candidate.generationDuration/time.Duration(candidate.streamUpdates) >= minAverageGap
 }
 
-// speed is the output tokens generated inside the window after the first
+// ratedTokens returns the numerator and its source for the window after the first
 // output delta. Streamed reasoning counts, as in ccstatusline. Hidden
 // reasoning (e.g. Responses models that do not stream it) is generated before
 // the window opens, so its tokens are excluded instead of being divided by a
@@ -81,18 +93,33 @@ func (candidate generationCandidate) reliableStream() bool {
 // (e.g. Anthropic thinking mixed with redacted_thinking), so reasoning_tokens
 // would mix in-window and hidden tokens. Usage is otherwise authoritative:
 // the text estimate is too rough to override it.
-func (candidate generationCandidate) speed() float64 {
+func (candidate generationCandidate) ratedTokens() (float64, string) {
 	if !candidate.reliableStream() {
-		return 0
+		return 0, "unmeasurable"
 	}
 	tokens := float64(candidate.completionTokens)
 	if !candidate.reasoningStreamed {
 		tokens -= float64(candidate.reasoningTokens)
 	}
-	tokens--
-	if candidate.hiddenReasoning && (candidate.reasoningStreamed || candidate.reasoningTokens == 0) {
-		tokens = candidate.observedTokens
+	// Usage covers the entire response, while the clock starts when the
+	// first chunk has already arrived. Estimate its share of the billed
+	// tokens from its size relative to the rest of the streamed output.
+	firstTokens := 1.0
+	if totalEstimate := candidate.firstChunkTokens + candidate.observedTokens; tokens >= 2 && totalEstimate > 0 {
+		firstTokens = min(tokens-1, max(1, math.Round(tokens*candidate.firstChunkTokens/totalEstimate)))
 	}
+	tokens -= firstTokens
+	if candidate.hiddenReasoning && (candidate.reasoningStreamed || candidate.reasoningTokens == 0) {
+		return candidate.observedTokens, "text_estimate_hidden_reasoning"
+	}
+	if tokens <= 0 {
+		return candidate.observedTokens, "text_estimate"
+	}
+	return tokens, "usage"
+}
+
+func (candidate generationCandidate) speed() float64 {
+	tokens, _ := candidate.ratedTokens()
 	if tokens <= 0 {
 		return 0
 	}
@@ -301,12 +328,17 @@ func (client *generationMetricsClient) CreateChatCompletionStreamWithOptions(ctx
 	}
 	candidate := sampler.candidate(message)
 	speed := candidate.speed()
-	if speed <= 0 {
-		speed = sampler.estimatedSpeed()
+	turnSpeed := turnGenerationCollectorFromContext(ctx).recordSpeed(speed)
+	if logger, _ := ctx.Value(generationLogKey{}).(*log.Logger); logger != nil {
+		tokens, source := candidate.ratedTokens()
+		logger.Printf("generation_speed model=%q source=%s rated_tokens=%.2f start=%s end=%s duration_s=%.6f tok_s=%.3f turn_tok_s=%.3f completion_tokens=%d reasoning_tokens=%d streamed_reasoning=%t hidden_reasoning=%t",
+			model, source, tokens, candidate.firstOutput.Format(time.RFC3339Nano), candidate.lastOutput.Format(time.RFC3339Nano),
+			candidate.generationDuration.Seconds(), speed, turnSpeed, candidate.completionTokens, candidate.reasoningTokens,
+			candidate.reasoningStreamed, candidate.hiddenReasoning)
 	}
 	// Replace (or retract) live samples with the value the API will report,
 	// e.g. when later deltas arrive as a buffered dump and fail the check.
-	live.flush(turnGenerationCollectorFromContext(ctx).recordSpeed(speed))
+	live.flush(turnSpeed)
 	if len(message.ToolCalls) > 0 || message.FinalContent() == "" || candidate.firstTokenLatency < 0 {
 		return message, nil
 	}
@@ -329,7 +361,7 @@ type streamSampler struct {
 	streamUpdates                        int
 	sawReasoning, hiddenReasoning        bool
 	// units accumulate tokenEstimateUnits after the first delta.
-	units int
+	units, firstChunkUnits int
 }
 
 type outputKind int
@@ -388,7 +420,7 @@ func (sampler *streamSampler) restart() {
 	defer sampler.mu.Unlock()
 	sampler.startedAt = sampler.now()
 	sampler.firstChunkAt, sampler.lastChunkAt, sampler.firstTextAt = time.Time{}, time.Time{}, time.Time{}
-	sampler.streamUpdates, sampler.units = 0, 0
+	sampler.streamUpdates, sampler.units, sampler.firstChunkUnits = 0, 0, 0
 	sampler.sawReasoning, sampler.hiddenReasoning = false, false
 	sampler.live.restart()
 }
@@ -424,6 +456,7 @@ func (sampler *streamSampler) record(chunk string, kind outputKind) {
 func (sampler *streamSampler) add(chunk string, at time.Time) {
 	if sampler.firstChunkAt.IsZero() {
 		sampler.firstChunkAt = at
+		sampler.firstChunkUnits = tokenEstimateUnits(chunk)
 	} else {
 		sampler.streamUpdates++
 		sampler.units += tokenEstimateUnits(chunk)
@@ -457,19 +490,14 @@ func (sampler *streamSampler) candidateLocked(message AssistantMessage) generati
 		completionTokens:    message.Usage.CompletionTokens,
 		reasoningTokens:     message.Usage.ReasoningTokens,
 		generationDuration:  sampler.lastChunkAt.Sub(sampler.firstChunkAt),
+		firstOutput:         sampler.firstChunkAt,
+		lastOutput:          sampler.lastChunkAt,
 		streamUpdates:       sampler.streamUpdates,
 		reasoningStreamed:   sampler.sawReasoning,
 		hiddenReasoning:     sampler.hiddenReasoning,
 		observedTokens:      float64(sampler.units) / 4,
+		firstChunkTokens:    float64(sampler.firstChunkUnits) / 4,
 	}
-}
-
-// estimatedSpeed applies the same check as the final rate to the text-based
-// token estimate, so it is available once the window allows, before usage.
-func (sampler *streamSampler) estimatedSpeed() float64 {
-	sampler.mu.Lock()
-	defer sampler.mu.Unlock()
-	return sampler.estimatedSpeedLocked()
 }
 
 func (sampler *streamSampler) estimatedSpeedLocked() float64 {

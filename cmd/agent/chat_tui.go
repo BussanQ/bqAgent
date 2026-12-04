@@ -134,6 +134,7 @@ func (backend *tuiBackend) RunTurnWithAttachments(ctx context.Context, sessionID
 			})
 		})
 	}
+	ctx = agent.WithGenerationSpeedLog(ctx, log.Default())
 	ctx = agent.WithLiveSpeed(ctx, events.Speed)
 	ctx = agent.WithContextUsage(ctx, events.Context)
 	response, err := backend.service.HandleTurnWithOptions(ctx, appserver.TurnRequest{

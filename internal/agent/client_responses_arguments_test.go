@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -141,6 +142,7 @@ func TestResponsesStreamMarksHiddenReasoning(t *testing.T) {
 		hidden   bool
 		streamed bool
 	}{
+		{name: "reasoning item with raw deltas", item: "reasoning", delta: "response.reasoning_text.delta", streamed: true},
 		{name: "encrypted reasoning item", item: "reasoning", hidden: true},
 		{name: "message item", item: "message"},
 		// A summary is written after hidden reasoning, not the reasoning itself.
@@ -166,6 +168,44 @@ func TestResponsesStreamMarksHiddenReasoning(t *testing.T) {
 			}
 			if sampler.hiddenReasoning != test.hidden || sampler.sawReasoning != test.streamed {
 				t.Fatalf("hidden = %v, streamed = %v; want %v, %v", sampler.hiddenReasoning, sampler.sawReasoning, test.hidden, test.streamed)
+			}
+		})
+	}
+}
+
+func TestResponsesFinalSpeedUsesUsageForStreamedReasoning(t *testing.T) {
+	const opened = `data: {"type":"response.output_item.added","output_index":0,"item":{"id":"r","type":"reasoning"}}`
+	const raw = `data: {"type":"response.reasoning_text.delta","item_id":"r","delta":"想"}`
+	const other = `data: {"type":"response.output_item.added","output_index":1,"item":{"id":"hidden","type":"reasoning"}}`
+	const done = `data: {"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":51,"output_tokens_details":{"reasoning_tokens":1}}}}`
+	for _, tc := range []struct {
+		name, extra, source string
+		want                float64
+	}{
+		{"fully streamed", "", "usage", 50},
+		{"separate hidden item", other, "text_estimate_hidden_reasoning", 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := strings.Repeat("蓝", 100)
+			body := strings.Join([]string{opened, raw, tc.extra, fmt.Sprintf(`data: {"type":"response.output_text.delta","delta":%q}`, answer), done}, "\n\n")
+			httpClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			client := &generationMetricsClient{inner: newTestResilientClient(APITypeOpenAIResponse, "https://stream.test", httpClient, 0), now: func() time.Time { clock = clock.Add(time.Second); return clock }}
+			var diagnostic strings.Builder
+			ctx, collector := withTurnGenerationCollector(WithGenerationSpeedLog(context.Background(), log.New(&diagnostic, "", 0)))
+			msg, err := client.CreateChatCompletionStream(ctx, testModel, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := collector.metricsFor(msg.FinalContent()).TokensPerSecond; got != tc.want {
+				t.Fatalf("TPS=%v, want %v", got, tc.want)
+			}
+			for _, field := range []string{"source=" + tc.source, fmt.Sprintf("rated_tokens=%.2f", tc.want), "start=2026-01-01T00:00:02Z", "end=2026-01-01T00:00:03Z", "duration_s=1.000000"} {
+				if !strings.Contains(diagnostic.String(), field) {
+					t.Fatalf("missing %q in %s", field, &diagnostic)
+				}
 			}
 		})
 	}

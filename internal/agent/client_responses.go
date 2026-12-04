@@ -213,6 +213,15 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 	var finalOutput []openAIResponseOutput
 	messageItems := map[int]openAIResponseOutput{}
 	messageDeltas := map[int]string{}
+	// A reasoning item can carry raw streamed text, a summary, or only
+	// opaque content. Its opening event alone cannot distinguish these.
+	type reasoningItem struct {
+		index int
+		id    string
+	}
+	reasoningItems := map[reasoningItem]bool{}
+	rawReasoningIDs := map[string]bool{}
+	rawReasoningIndexes := map[int]string{}
 	eventCounts := map[string]int{}
 
 	scanner := bufio.NewScanner(response.Body)
@@ -257,6 +266,9 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 			}
 			return AssistantMessage{}, providerStreamEventError(message, firstNonBlank(event.Response.Error.Code, event.Response.Error.Type, event.Error.Code, event.Error.Type, event.Type))
 		}
+		if (event.Type == "response.output_item.added" || event.Type == "response.output_item.done") && event.Item.Type == "reasoning" {
+			reasoningItems[reasoningItem{messageIndex, event.Item.ID}] = true
+		}
 		switch event.Type {
 		case "response.output_text.delta":
 			if event.Delta != "" {
@@ -268,9 +280,6 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 				onChunk(event.Delta)
 			}
 		case "response.output_item.added":
-			if event.Item.Type == "reasoning" {
-				reportHiddenReasoning(ctx)
-			}
 			if event.Item.Type != "function_call" {
 				messageItems[messageIndex] = event.Item
 			}
@@ -359,6 +368,12 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 			if strings.Contains(event.Type, "summary") {
 				reportReasoningSummaryDelta(ctx, event.Delta)
 			} else {
+				if event.ItemID != "" {
+					rawReasoningIDs[event.ItemID] = true
+				}
+				if event.OutputIndex != nil || event.ItemID == "" {
+					rawReasoningIndexes[messageIndex] = event.ItemID
+				}
 				reportReasoningDelta(ctx, event.Delta)
 			}
 		}
@@ -373,6 +388,20 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 	if !sawTerminal {
 		incomplete := &IncompleteStreamError{Provider: "responses", Reason: "missing response.completed or response.incomplete event"}
 		return AssistantMessage{}, providerProtocolError(incomplete.Error(), incomplete)
+	}
+
+	for index, item := range finalOutput {
+		if item.Type == "reasoning" {
+			reasoningItems[reasoningItem{index, item.ID}] = true
+		}
+	}
+	for item := range reasoningItems {
+		rawID, streamedAtIndex := rawReasoningIndexes[item.index]
+		if rawReasoningIDs[item.id] || (streamedAtIndex && (rawID == "" || item.id == "" || rawID == item.id)) {
+			continue
+		}
+		reportHiddenReasoning(ctx)
+		break
 	}
 
 	message := AssistantMessage{Role: "assistant", Content: content.String(), Completion: completion, Usage: usage}
