@@ -60,14 +60,15 @@ func (call *liveSpeedCall) due(at time.Time) bool {
 	return call.shared.reported.IsZero() || at.Sub(call.shared.reported) >= LiveSpeedInterval
 }
 
-func (call *liveSpeedCall) report(speed float64, at time.Time) {
+func (call *liveSpeedCall) report(speed float64, at time.Time, correctSample bool) {
 	if call == nil || speed <= 0 {
 		return
 	}
 	shared := call.shared
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
-	if !shared.reported.IsZero() && at.Sub(shared.reported) < LiveSpeedInterval {
+	// A separate usage event may correct the estimate for the same output window.
+	if !shared.reported.IsZero() && at.Sub(shared.reported) < LiveSpeedInterval && !(correctSample && at.Equal(shared.reported)) {
 		return
 	}
 	shared.reported = at

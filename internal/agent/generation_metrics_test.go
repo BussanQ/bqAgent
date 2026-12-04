@@ -148,7 +148,7 @@ func TestGenerationMetricsRateCountsOnlyStreamedReasoning(t *testing.T) {
 		{name: "streamed", streamed: true, want: 11},
 	} {
 		collector := &turnGenerationCollector{}
-		collector.record(generationCandidate{
+		candidate := generationCandidate{
 			content:            "answer",
 			firstTokenLatency:  250 * time.Millisecond,
 			completionTokens:   12,
@@ -156,7 +156,9 @@ func TestGenerationMetricsRateCountsOnlyStreamedReasoning(t *testing.T) {
 			generationDuration: time.Second,
 			streamUpdates:      5,
 			reasoningStreamed:  test.streamed,
-		})
+		}
+		candidate.measure()
+		collector.record(candidate)
 		metrics := collector.metricsFor("answer")
 		if !metrics.Available {
 			t.Fatalf("%s: metrics are unavailable", test.name)

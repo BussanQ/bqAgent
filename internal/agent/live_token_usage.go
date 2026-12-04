@@ -116,7 +116,16 @@ func resetLiveTokenOutput(ctx context.Context) {
 	})
 }
 
+func (usage TokenUsage) hasMeasuredOutput() bool {
+	return !usage.Estimated && (usage.CompletionTokensAvailable || usage.CompletionTokens > 0)
+}
+
 func reportLiveTokenUsage(ctx context.Context, usage TokenUsage) {
+	if usage.hasMeasuredOutput() {
+		if sampler, _ := ctx.Value(outputSamplerKey{}).(*streamSampler); sampler != nil {
+			sampler.recordUsage(usage)
+		}
+	}
 	call, _ := ctx.Value(liveCallKey{}).(*liveUsageCall)
 	if call == nil {
 		return

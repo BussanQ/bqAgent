@@ -53,6 +53,7 @@ type generationCandidate struct {
 	reasoningTokens         int
 	generationDuration      time.Duration
 	firstOutput, lastOutput time.Time
+	tokensPerSecond         float64
 	streamUpdates           int
 	// reasoningStreamed is set when reasoning deltas arrived inside the
 	// window, so reasoning tokens were generated within it.
@@ -62,8 +63,10 @@ type generationCandidate struct {
 	hiddenReasoning bool
 	// observedTokens estimates the output actually streamed inside the
 	// window (deltas after the first), from text length.
-	observedTokens   float64
-	firstChunkTokens float64
+	observedTokens     float64
+	firstChunkTokens   float64
+	firstUsage         TokenUsage
+	completionReported bool
 }
 
 // minSpeedWindow is the shortest first-to-last-delta window a rate is taken
@@ -97,29 +100,40 @@ func (candidate generationCandidate) ratedTokens() (float64, string) {
 	if !candidate.reliableStream() {
 		return 0, "unmeasurable"
 	}
+	if candidate.hiddenReasoning && (candidate.reasoningStreamed || candidate.reasoningTokens == 0) {
+		return candidate.observedTokens, "text_estimate_hidden_reasoning"
+	}
 	tokens := float64(candidate.completionTokens)
 	if !candidate.reasoningStreamed {
 		tokens -= float64(candidate.reasoningTokens)
 	}
 	// Usage covers the entire response, while the clock starts when the
-	// first chunk has already arrived. Estimate its share of the billed
-	// tokens from its size relative to the rest of the streamed output.
+	// first chunk has already arrived. Use its reported count if available,
+	// otherwise estimate its share of the billed tokens by relative size.
 	firstTokens := 1.0
-	if totalEstimate := candidate.firstChunkTokens + candidate.observedTokens; tokens >= 2 && totalEstimate > 0 {
+	if candidate.firstUsage.CompletionTokensAvailable {
+		firstTokens = float64(candidate.firstUsage.CompletionTokens)
+		if !candidate.reasoningStreamed {
+			firstTokens = max(0, firstTokens-float64(candidate.firstUsage.ReasoningTokens))
+		}
+	} else if totalEstimate := candidate.firstChunkTokens + candidate.observedTokens; tokens >= 2 && totalEstimate > 0 {
 		firstTokens = min(tokens-1, max(1, math.Round(tokens*candidate.firstChunkTokens/totalEstimate)))
 	}
 	tokens -= firstTokens
-	if candidate.hiddenReasoning && (candidate.reasoningStreamed || candidate.reasoningTokens == 0) {
-		return candidate.observedTokens, "text_estimate_hidden_reasoning"
-	}
-	if tokens <= 0 {
+	if tokens <= 0 && !candidate.completionReported {
 		return candidate.observedTokens, "text_estimate"
 	}
-	return tokens, "usage"
+	return max(0, tokens), "usage"
 }
 
-func (candidate generationCandidate) speed() float64 {
-	tokens, _ := candidate.ratedTokens()
+// measure fixes the final rate used by the log, live flush, and turn metrics.
+func (candidate *generationCandidate) measure() (float64, string) {
+	tokens, source := candidate.ratedTokens()
+	candidate.tokensPerSecond = candidate.speedFor(tokens)
+	return tokens, source
+}
+
+func (candidate generationCandidate) speedFor(tokens float64) float64 {
 	if tokens <= 0 {
 		return 0
 	}
@@ -205,7 +219,7 @@ func (collector *turnGenerationCollector) metricsFor(result string) TurnGenerati
 		GenerationDuration:  candidate.generationDuration,
 		CacheMetrics:        cache,
 	}
-	if metrics.TokensPerSecond = candidate.speed(); metrics.TokensPerSecond <= 0 {
+	if metrics.TokensPerSecond = candidate.tokensPerSecond; metrics.TokensPerSecond <= 0 {
 		metrics.TokensPerSecond = lastSpeed
 	}
 	return metrics
@@ -327,13 +341,12 @@ func (client *generationMetricsClient) CreateChatCompletionStreamWithOptions(ctx
 		return message, err
 	}
 	candidate := sampler.candidate(message)
-	speed := candidate.speed()
-	turnSpeed := turnGenerationCollectorFromContext(ctx).recordSpeed(speed)
+	tokens, source := candidate.measure()
+	turnSpeed := turnGenerationCollectorFromContext(ctx).recordSpeed(candidate.tokensPerSecond)
 	if logger, _ := ctx.Value(generationLogKey{}).(*log.Logger); logger != nil {
-		tokens, source := candidate.ratedTokens()
 		logger.Printf("generation_speed model=%q source=%s rated_tokens=%.2f start=%s end=%s duration_s=%.6f tok_s=%.3f turn_tok_s=%.3f completion_tokens=%d reasoning_tokens=%d streamed_reasoning=%t hidden_reasoning=%t",
 			model, source, tokens, candidate.firstOutput.Format(time.RFC3339Nano), candidate.lastOutput.Format(time.RFC3339Nano),
-			candidate.generationDuration.Seconds(), speed, turnSpeed, candidate.completionTokens, candidate.reasoningTokens,
+			candidate.generationDuration.Seconds(), candidate.tokensPerSecond, turnSpeed, candidate.completionTokens, candidate.reasoningTokens,
 			candidate.reasoningStreamed, candidate.hiddenReasoning)
 	}
 	// Replace (or retract) live samples with the value the API will report,
@@ -362,6 +375,11 @@ type streamSampler struct {
 	sawReasoning, hiddenReasoning        bool
 	// units accumulate tokenEstimateUnits after the first delta.
 	units, firstChunkUnits int
+	// A cumulative count covers all deltas through its event. Only estimate
+	// the tail after that snapshot when later events omit usage.
+	usage, firstUsage TokenUsage
+	unitsAtUsage      int
+	pendingUsage      bool
 }
 
 type outputKind int
@@ -422,6 +440,8 @@ func (sampler *streamSampler) restart() {
 	sampler.firstChunkAt, sampler.lastChunkAt, sampler.firstTextAt = time.Time{}, time.Time{}, time.Time{}
 	sampler.streamUpdates, sampler.units, sampler.firstChunkUnits = 0, 0, 0
 	sampler.sawReasoning, sampler.hiddenReasoning = false, false
+	sampler.usage, sampler.firstUsage = TokenUsage{}, TokenUsage{}
+	sampler.unitsAtUsage, sampler.pendingUsage = 0, false
 	sampler.live.restart()
 }
 
@@ -442,14 +462,14 @@ func (sampler *streamSampler) record(chunk string, kind outputKind) {
 		sampler.hiddenReasoning = true
 	}
 	sampler.add(chunk, at)
-	due := sampler.live.due(at)
+	due := !sampler.pendingUsage && sampler.live.due(at)
 	var speed float64
 	if due {
-		speed = sampler.estimatedSpeedLocked()
+		speed = sampler.liveSpeedLocked()
 	}
 	sampler.mu.Unlock()
 	if due {
-		sampler.live.report(speed, at)
+		sampler.live.report(speed, at, false)
 	}
 }
 
@@ -497,13 +517,59 @@ func (sampler *streamSampler) candidateLocked(message AssistantMessage) generati
 		hiddenReasoning:     sampler.hiddenReasoning,
 		observedTokens:      float64(sampler.units) / 4,
 		firstChunkTokens:    float64(sampler.firstChunkUnits) / 4,
+		firstUsage:          sampler.firstUsage,
+		completionReported:  message.Usage.CompletionTokensAvailable,
 	}
 }
 
-func (sampler *streamSampler) estimatedSpeedLocked() float64 {
-	candidate := sampler.candidateLocked(AssistantMessage{})
-	if sampler.units <= 0 || !candidate.reliableStream() {
+// Some providers send deltas and their cumulative usage in one event. Wait
+// for all those deltas before publishing, so an estimate cannot take the
+// throttle slot reserved for the measured sample.
+func beginStreamUsage(ctx context.Context, usage TokenUsage) {
+	if !usage.hasMeasuredOutput() {
+		return
+	}
+	if sampler, _ := ctx.Value(outputSamplerKey{}).(*streamSampler); sampler != nil && sampler.live != nil {
+		sampler.mu.Lock()
+		sampler.pendingUsage = true
+		sampler.mu.Unlock()
+	}
+}
+
+func (sampler *streamSampler) recordUsage(usage TokenUsage) {
+	sampler.mu.Lock()
+	sampler.pendingUsage = false
+	at := sampler.lastChunkAt
+	if at.IsZero() || usage.CompletionTokens < sampler.usage.CompletionTokens {
+		sampler.mu.Unlock()
+		return
+	}
+	usage.CompletionTokensAvailable = true
+	if sampler.streamUpdates == 0 {
+		sampler.firstUsage = usage
+	}
+	sampler.usage = usage
+	sampler.unitsAtUsage = sampler.units
+	var speed float64
+	if sampler.live != nil {
+		speed = sampler.liveSpeedLocked()
+	}
+	sampler.mu.Unlock()
+	sampler.live.report(speed, at, true)
+}
+
+func (sampler *streamSampler) liveSpeedLocked() float64 {
+	candidate := sampler.candidateLocked(AssistantMessage{Usage: sampler.usage})
+	if !candidate.reliableStream() {
 		return 0
 	}
-	return float64(sampler.units) / 4 / candidate.generationDuration.Seconds()
+	// Apportion the first chunk against just the text covered by usage.
+	// A snapshot covering only the first chunk contributes zero to the window.
+	tail := float64(sampler.units-sampler.unitsAtUsage) / 4
+	candidate.observedTokens = float64(sampler.unitsAtUsage) / 4
+	var counted float64
+	if sampler.unitsAtUsage > 0 {
+		counted, _ = candidate.ratedTokens()
+	}
+	return candidate.speedFor(counted + tail)
 }

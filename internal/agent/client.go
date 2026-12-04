@@ -575,11 +575,13 @@ func (c *Client) createChatCompletionStream(ctx context.Context, model string, m
 		if chunk.Error.Message != "" || chunk.Error.Type != "" || chunk.Error.Code != "" {
 			return AssistantMessage{}, providerStreamEventError(chunk.Error.Message, firstNonBlank(chunk.Error.Code, chunk.Error.Type))
 		}
+		chunkUsage := chunk.Usage.tokenUsage()
+		beginStreamUsage(ctx, chunkUsage)
 		if chunk.Usage.TotalTokens > 0 || chunk.Usage.PromptTokens != nil || chunk.Usage.CompletionTokens != nil {
-			usage = chunk.Usage.tokenUsage()
+			usage = chunkUsage
 		}
 		if len(chunk.Choices) == 0 {
-			reportLiveTokenUsage(ctx, chunk.Usage.tokenUsage())
+			reportLiveTokenUsage(ctx, chunkUsage)
 			continue
 		}
 		choice := chunk.Choices[0]
@@ -655,7 +657,7 @@ func (c *Client) createChatCompletionStream(ctx context.Context, model string, m
 				reportOutputDelta(ctx, tc.Function.Arguments)
 			}
 		}
-		reportLiveTokenUsage(ctx, chunk.Usage.tokenUsage())
+		reportLiveTokenUsage(ctx, chunkUsage)
 	}
 	if err := scanner.Err(); err != nil {
 		return AssistantMessage{}, providerTransportError(ctx, err)

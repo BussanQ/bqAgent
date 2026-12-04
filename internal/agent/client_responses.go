@@ -269,6 +269,8 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 		if (event.Type == "response.output_item.added" || event.Type == "response.output_item.done") && event.Item.Type == "reasoning" {
 			reasoningItems[reasoningItem{messageIndex, event.Item.ID}] = true
 		}
+		eventUsage := tokenUsageFromOpenAIResponse(event.Response.Usage)
+		beginStreamUsage(ctx, eventUsage)
 		switch event.Type {
 		case "response.output_text.delta":
 			if event.Delta != "" {
@@ -354,7 +356,7 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 		case "response.completed", "response.incomplete":
 			sawTerminal = true
 			finalOutput = event.Response.Output
-			usage = tokenUsageFromOpenAIResponse(event.Response.Usage)
+			usage = eventUsage
 			completion = completionFromOpenAIResponse(event.Response)
 			if event.Type == "response.incomplete" && completion.StopReason == "" {
 				completion.StopReason = "incomplete"
@@ -377,7 +379,7 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 				reportReasoningDelta(ctx, event.Delta)
 			}
 		}
-		reportLiveTokenUsage(ctx, tokenUsageFromOpenAIResponse(event.Response.Usage))
+		reportLiveTokenUsage(ctx, eventUsage)
 		if sawTerminal {
 			break
 		}

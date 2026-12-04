@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -363,5 +364,116 @@ func TestLiveMetricsDiscardFailedStreamAttempt(t *testing.T) {
 	// TTFT is measured from the retry, not from the failed attempt.
 	if metrics := collector.metricsFor("new"); !metrics.Available || metrics.FirstTokenLatency != time.Second {
 		t.Fatalf("metrics = %+v", metrics)
+	}
+}
+
+func TestLiveSpeedPrefersCumulativeOutputUsage(t *testing.T) {
+	// The first chunk contains two reported tokens. At one second, usage
+	// covers 22 tokens despite 100 visible Chinese characters in the delta.
+	// At four seconds, only the 20 characters after that snapshot need estimating.
+	text := strings.Repeat("蓝", 100)
+	tail := strings.Repeat("天", 20)
+	for _, api := range []APIType{APITypeOpenAI, APITypeOpenAIResponse, APITypeAnthropic} {
+		t.Run(string(api), func(t *testing.T) {
+			var events []string
+			switch api {
+			case APITypeOpenAI:
+				events = []string{
+					`{"choices":[{"delta":{"content":"天空"}}],"usage":{"completion_tokens":2}}`,
+					fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}],"usage":{"completion_tokens":22}}`, text),
+					`{"choices":[]}`,
+					fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}],"usage":{"prompt_tokens":80}}`, tail),
+					`{"choices":[],"usage":{"completion_tokens":34}}`, "[DONE]",
+				}
+			case APITypeOpenAIResponse:
+				events = []string{
+					`{"type":"response.output_text.delta","delta":"天空","response":{"usage":{"output_tokens":2}}}`,
+					fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q,"response":{"usage":{"output_tokens":22}}}`, text),
+					`{"type":"response.in_progress"}`,
+					fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q}`, tail),
+					`{"type":"response.in_progress","response":{"usage":{"output_tokens":34}}}`,
+					`{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":34}}}`,
+				}
+			case APITypeAnthropic:
+				events = []string{
+					`{"type":"content_block_delta","delta":{"type":"text_delta","text":"天空"}}`,
+					`{"type":"message_delta","usage":{"output_tokens":2}}`,
+					fmt.Sprintf(`{"type":"content_block_delta","delta":{"type":"text_delta","text":%q}}`, text),
+					`{"type":"message_delta","usage":{"output_tokens":22}}`,
+					fmt.Sprintf(`{"type":"content_block_delta","delta":{"type":"text_delta","text":%q}}`, tail),
+					`{"type":"message_delta","usage":{"output_tokens":34}}`, `{"type":"message_stop"}`,
+				}
+			}
+			clock := time.Unix(10, 0)
+			start := clock
+			var latest float64
+			// Each check runs before reading the next event, including before
+			// the terminal event. The usage-only packet may arrive much later.
+			firstMeasured := 2
+			tailIndex := 3
+			if api == APITypeAnthropic {
+				firstMeasured, tailIndex = 4, 4
+			}
+			reader := &liveUsageEventReader{events: events, check: func(i int) {
+				if i == firstMeasured && latest != 20 {
+					t.Fatalf("measured speed = %v, want 20", latest)
+				}
+				if i == tailIndex+1 && latest != 10 {
+					t.Fatalf("speed with unreported tail = %v, want 10", latest)
+				}
+				if i == tailIndex+2 && latest != 8 {
+					t.Fatalf("reconciled speed before terminal event = %v, want 8", latest)
+				}
+				offset := time.Second
+				if i == 0 || (api == APITypeAnthropic && i == 1) {
+					offset = 0
+				}
+				if i >= tailIndex {
+					offset = 4 * time.Second
+				}
+				if i > tailIndex {
+					offset = 9 * time.Second
+				}
+				clock = start.Add(offset)
+			}}
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(reader)}, nil
+			})
+			client := &generationMetricsClient{inner: newTestResilientClient(api, "https://unused.test", &http.Client{Transport: transport}, 0), now: func() time.Time { return clock }}
+			ctx := WithLiveSpeed(context.Background(), func(v float64) { latest = v })
+			if _, err := client.CreateChatCompletionStream(ctx, testModel, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if latest != 8 {
+				t.Fatalf("final speed = %v, want 8", latest)
+			}
+		})
+	}
+}
+
+func TestLiveSpeedRetryClearsCumulativeUsage(t *testing.T) {
+	now := time.Unix(10, 0)
+	var latest float64
+	ctx := WithLiveSpeed(context.Background(), func(v float64) { latest = v })
+	sampler := &streamSampler{now: func() time.Time { return now }, live: beginLiveSpeed(ctx)}
+	ctx = context.WithValue(ctx, outputSamplerKey{}, sampler)
+	sampler.text("first")
+	reportLiveTokenUsage(ctx, TokenUsage{CompletionTokens: 5})
+	now = now.Add(time.Second)
+	sampler.text("old")
+	reportLiveTokenUsage(ctx, TokenUsage{CompletionTokens: 55})
+	if latest != 50 {
+		t.Fatalf("old speed = %v, want 50", latest)
+	}
+	sampler.restart()
+	sampler.text("新")
+	now = now.Add(time.Second)
+	sampler.text("天空")
+	if latest != 2 {
+		t.Fatalf("retry estimate = %v, want 2", latest)
+	}
+	reportLiveTokenUsage(ctx, TokenUsage{CompletionTokens: 5})
+	if latest != 3 {
+		t.Fatalf("retry measured speed = %v, want 3", latest)
 	}
 }
