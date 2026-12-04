@@ -257,7 +257,7 @@ func TestLiveTokenUsageStreamsWithoutFinalUsage(t *testing.T) {
 				if (err != nil) != truncated {
 					t.Fatalf("truncated=%v, err=%v", truncated, err)
 				}
-				if latest != (LiveTokenUsage{InputTokens: 100, OutputTokens: 4, OutputEstimated: true, Calls: 1}) {
+				if latest != (LiveTokenUsage{InputTokens: 100, OutputTokens: 3, OutputEstimated: true, Calls: 1}) {
 					t.Fatalf("missing final usage must retain streamed counts: %+v", latest)
 				}
 			})
@@ -284,7 +284,7 @@ func TestLiveTokenUsageNonStreamingAndNestedWrappers(t *testing.T) {
 		if reported && (latest.InputTokens != 0 || latest.OutputTokens != 0) {
 			t.Fatalf("explicit zero: %+v", latest)
 		}
-		if !reported && (latest.InputTokens == 0 || latest.OutputTokens != 4) {
+		if !reported && (latest.InputTokens == 0 || latest.OutputTokens != 3) {
 			t.Fatalf("missing usage: %+v", latest)
 		}
 	}
@@ -299,14 +299,14 @@ func TestLiveTokenUsageNestedStreamingCountsDeltasOnce(t *testing.T) {
 	}
 	client := instrumentGenerationMetrics(instrumentGenerationMetrics(stub))
 	_, err := client.CreateChatCompletionStream(ctx, testModel, nil, nil, func(string) {
-		if latest.Calls != 1 || latest.OutputTokens > 4 {
+		if latest.Calls != 1 || latest.OutputTokens > 3 {
 			t.Fatalf("visible delta counted more than once: %+v", latest)
 		}
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if latest.OutputTokens != 4 || !latest.OutputEstimated || latest.Calls != 1 {
+	if latest.OutputTokens != 3 || !latest.OutputEstimated || latest.Calls != 1 {
 		t.Fatalf("nested streaming usage = %+v", latest)
 	}
 }
@@ -353,7 +353,7 @@ func TestLiveMetricsDiscardFailedStreamAttempt(t *testing.T) {
 	if _, err := client.CreateChatCompletionStream(ctx, testModel, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	// Only the retried response ("new" = 3 ASCII units -> 1 token) is counted.
+	// Only the retried response ("new" = 3 ASCII characters -> 1 token) is counted.
 	if latest.OutputTokens != 1 || latest.Calls != 1 {
 		t.Fatalf("usage = %+v", latest)
 	}
@@ -418,8 +418,8 @@ func TestLiveSpeedPrefersCumulativeOutputUsage(t *testing.T) {
 				if i == firstMeasured && latest != 20 {
 					t.Fatalf("measured speed = %v, want 20", latest)
 				}
-				if i == tailIndex+1 && latest != 10 {
-					t.Fatalf("speed with unreported tail = %v, want 10", latest)
+				if i == tailIndex+1 && latest != (20+13.75)/4 {
+					t.Fatalf("speed with unreported tail = %v, want 8.4375", latest)
 				}
 				if i == tailIndex+2 && latest != 8 {
 					t.Fatalf("reconciled speed before terminal event = %v, want 8", latest)
@@ -469,11 +469,47 @@ func TestLiveSpeedRetryClearsCumulativeUsage(t *testing.T) {
 	sampler.text("新")
 	now = now.Add(time.Second)
 	sampler.text("天空")
-	if latest != 2 {
-		t.Fatalf("retry estimate = %v, want 2", latest)
+	if latest != 1.375 {
+		t.Fatalf("retry estimate = %v, want 1.375", latest)
 	}
 	reportLiveTokenUsage(ctx, TokenUsage{CompletionTokens: 5})
 	if latest != 3 {
 		t.Fatalf("retry measured speed = %v, want 3", latest)
+	}
+}
+
+func TestLiveSpeedKeepsMeasuredPrefixAtCompletion(t *testing.T) {
+	now := time.Unix(10, 0)
+	var speed float64
+	var output LiveTokenUsage
+	ctx := WithLiveSpeed(context.Background(), func(v float64) { speed = v })
+	ctx = WithLiveTokenUsage(ctx, func(v LiveTokenUsage) { output = v })
+	ctx, finishUsage := beginLiveTokenCall(ctx, nil, nil, ChatCompletionOptions{})
+	sampler := &streamSampler{live: beginLiveSpeed(ctx), now: func() time.Time { return now }}
+	ctx = context.WithValue(ctx, outputSamplerKey{}, sampler)
+	add := func(text string) {
+		sampler.text(text)
+		reportLiveTokenDelta(ctx, text)
+	}
+	add("天")
+	reportLiveTokenUsage(ctx, TokenUsage{CompletionTokens: 1})
+	now = now.Add(time.Second)
+	middle := strings.Repeat("蓝", 100)
+	add(middle)
+	reportLiveTokenUsage(ctx, TokenUsage{CompletionTokens: 11})
+	if speed != 10 || output.OutputTokens != 11 {
+		t.Fatalf("measured speed %v, usage %+v", speed, output)
+	}
+	now = now.Add(3 * time.Second)
+	add("天空很蓝")
+	message := AssistantMessage{Content: "天" + middle + "天空很蓝", Usage: TokenUsage{CompletionTokens: 11}}
+	finishUsage(message)
+	candidate := sampler.candidate(message)
+	tokens, source := candidate.measure()
+	if speed != 12.75/4 || candidate.tokensPerSecond != speed || tokens != 12.75 || source != "usage_and_text_estimate" {
+		t.Fatalf("live %v, final %v from %v tokens (%s)", speed, candidate.tokensPerSecond, tokens, source)
+	}
+	if output.OutputTokens != 14 || !output.OutputEstimated {
+		t.Fatalf("output = %+v", output)
 	}
 }

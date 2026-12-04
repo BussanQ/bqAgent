@@ -63,7 +63,9 @@ type generationCandidate struct {
 	hiddenReasoning bool
 	// observedTokens estimates the output actually streamed inside the
 	// window (deltas after the first), from text length.
-	observedTokens     float64
+	observedTokens float64
+	// estimatedTail covers later deltas beyond the last cumulative usage snapshot.
+	estimatedTail      float64
 	firstChunkTokens   float64
 	firstUsage         TokenUsage
 	completionReported bool
@@ -101,7 +103,7 @@ func (candidate generationCandidate) ratedTokens() (float64, string) {
 		return 0, "unmeasurable"
 	}
 	if candidate.hiddenReasoning && (candidate.reasoningStreamed || candidate.reasoningTokens == 0) {
-		return candidate.observedTokens, "text_estimate_hidden_reasoning"
+		return candidate.observedTokens + candidate.estimatedTail, "text_estimate_hidden_reasoning"
 	}
 	tokens := float64(candidate.completionTokens)
 	if !candidate.reasoningStreamed {
@@ -122,6 +124,9 @@ func (candidate generationCandidate) ratedTokens() (float64, string) {
 	tokens -= firstTokens
 	if tokens <= 0 && !candidate.completionReported {
 		return candidate.observedTokens, "text_estimate"
+	}
+	if candidate.estimatedTail > 0 {
+		return max(0, tokens) + candidate.estimatedTail, "usage_and_text_estimate"
 	}
 	return max(0, tokens), "usage"
 }
@@ -373,12 +378,12 @@ type streamSampler struct {
 	firstTextAt                          time.Time
 	streamUpdates                        int
 	sawReasoning, hiddenReasoning        bool
-	// units accumulate tokenEstimateUnits after the first delta.
-	units, firstChunkUnits int
+	// The speed window starts after the first delta.
+	estimatedTokens, firstChunkTokens float64
 	// A cumulative count covers all deltas through its event. Only estimate
 	// the tail after that snapshot when later events omit usage.
 	usage, firstUsage TokenUsage
-	unitsAtUsage      int
+	estimateAtUsage   float64
 	pendingUsage      bool
 }
 
@@ -438,10 +443,10 @@ func (sampler *streamSampler) restart() {
 	defer sampler.mu.Unlock()
 	sampler.startedAt = sampler.now()
 	sampler.firstChunkAt, sampler.lastChunkAt, sampler.firstTextAt = time.Time{}, time.Time{}, time.Time{}
-	sampler.streamUpdates, sampler.units, sampler.firstChunkUnits = 0, 0, 0
+	sampler.streamUpdates, sampler.estimatedTokens, sampler.firstChunkTokens = 0, 0, 0
 	sampler.sawReasoning, sampler.hiddenReasoning = false, false
 	sampler.usage, sampler.firstUsage = TokenUsage{}, TokenUsage{}
-	sampler.unitsAtUsage, sampler.pendingUsage = 0, false
+	sampler.estimateAtUsage, sampler.pendingUsage = 0, false
 	sampler.live.restart()
 }
 
@@ -476,10 +481,10 @@ func (sampler *streamSampler) record(chunk string, kind outputKind) {
 func (sampler *streamSampler) add(chunk string, at time.Time) {
 	if sampler.firstChunkAt.IsZero() {
 		sampler.firstChunkAt = at
-		sampler.firstChunkUnits = tokenEstimateUnits(chunk)
+		sampler.firstChunkTokens = estimateOutputTokens(chunk)
 	} else {
 		sampler.streamUpdates++
-		sampler.units += tokenEstimateUnits(chunk)
+		sampler.estimatedTokens += estimateOutputTokens(chunk)
 	}
 	sampler.lastChunkAt = at
 }
@@ -501,24 +506,36 @@ func (sampler *streamSampler) candidateLocked(message AssistantMessage) generati
 	if !sampler.firstTextAt.IsZero() {
 		firstTokenLatency = sampler.firstTextAt.Sub(sampler.startedAt)
 	}
+	usage := message.Usage
+	covered := sampler.estimatedTokens
+	// An adapter's final message may omit usage or repeat the last snapshot.
+	// Match that count to the deltas it covers and estimate only newer deltas.
+	if !usage.hasMeasuredOutput() || (sampler.usage.hasMeasuredOutput() && usage.CompletionTokens <= sampler.usage.CompletionTokens) {
+		usage = TokenUsage{}
+		if sampler.firstUsage.hasMeasuredOutput() || sampler.estimateAtUsage > 0 {
+			usage = sampler.usage
+			covered = sampler.estimateAtUsage
+		}
+	}
 	return generationCandidate{
 		content:             message.FinalContent(),
 		firstTokenLatency:   firstTokenLatency,
 		promptTokens:        message.Usage.PromptTokens,
 		cachedPromptTokens:  message.Usage.CachedPromptTokens,
 		cacheUsageAvailable: message.Usage.CacheUsageAvailable,
-		completionTokens:    message.Usage.CompletionTokens,
-		reasoningTokens:     message.Usage.ReasoningTokens,
+		completionTokens:    usage.CompletionTokens,
+		reasoningTokens:     usage.ReasoningTokens,
 		generationDuration:  sampler.lastChunkAt.Sub(sampler.firstChunkAt),
 		firstOutput:         sampler.firstChunkAt,
 		lastOutput:          sampler.lastChunkAt,
 		streamUpdates:       sampler.streamUpdates,
 		reasoningStreamed:   sampler.sawReasoning,
 		hiddenReasoning:     sampler.hiddenReasoning,
-		observedTokens:      float64(sampler.units) / 4,
-		firstChunkTokens:    float64(sampler.firstChunkUnits) / 4,
+		observedTokens:      covered,
+		estimatedTail:       sampler.estimatedTokens - covered,
+		firstChunkTokens:    sampler.firstChunkTokens,
 		firstUsage:          sampler.firstUsage,
-		completionReported:  message.Usage.CompletionTokensAvailable,
+		completionReported:  usage.hasMeasuredOutput(),
 	}
 }
 
@@ -540,16 +557,16 @@ func (sampler *streamSampler) recordUsage(usage TokenUsage) {
 	sampler.mu.Lock()
 	sampler.pendingUsage = false
 	at := sampler.lastChunkAt
-	if at.IsZero() || usage.CompletionTokens < sampler.usage.CompletionTokens {
+	if usage.CompletionTokens < sampler.usage.CompletionTokens {
 		sampler.mu.Unlock()
 		return
 	}
 	usage.CompletionTokensAvailable = true
-	if sampler.streamUpdates == 0 {
+	if !at.IsZero() && sampler.streamUpdates == 0 {
 		sampler.firstUsage = usage
 	}
 	sampler.usage = usage
-	sampler.unitsAtUsage = sampler.units
+	sampler.estimateAtUsage = sampler.estimatedTokens
 	var speed float64
 	if sampler.live != nil {
 		speed = sampler.liveSpeedLocked()
@@ -559,17 +576,7 @@ func (sampler *streamSampler) recordUsage(usage TokenUsage) {
 }
 
 func (sampler *streamSampler) liveSpeedLocked() float64 {
-	candidate := sampler.candidateLocked(AssistantMessage{Usage: sampler.usage})
-	if !candidate.reliableStream() {
-		return 0
-	}
-	// Apportion the first chunk against just the text covered by usage.
-	// A snapshot covering only the first chunk contributes zero to the window.
-	tail := float64(sampler.units-sampler.unitsAtUsage) / 4
-	candidate.observedTokens = float64(sampler.unitsAtUsage) / 4
-	var counted float64
-	if sampler.unitsAtUsage > 0 {
-		counted, _ = candidate.ratedTokens()
-	}
-	return candidate.speedFor(counted + tail)
+	candidate := sampler.candidateLocked(AssistantMessage{})
+	tokens, _ := candidate.ratedTokens()
+	return candidate.speedFor(tokens)
 }

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"math"
 	"sync"
 
 	"bqagent/internal/tools"
@@ -36,7 +37,7 @@ type liveUsageCall struct {
 	collector         *liveUsageCollector
 	usage             LiveTokenUsage
 	outputBase        int
-	outputUnits       int
+	estimatedOutput   float64
 	inputReported     bool
 	outputReported    bool
 	cacheReported     bool
@@ -80,12 +81,12 @@ func beginLiveTokenCall(ctx context.Context, messages []map[string]any, definiti
 				usage.ReasoningTokens = 0
 			}
 			call.applyUsage(usage)
-			if call.usage.OutputEstimated {
-				units := tokenEstimateUnits(message.FinalContent())
+			if call.usage.OutputEstimated && !call.outputReported {
+				tokens := estimateOutputTokens(message.FinalContent())
 				for _, tool := range message.ToolCalls {
-					units += tokenEstimateUnits(tool.Function.Arguments)
+					tokens += estimateOutputTokens(tool.Function.Arguments)
 				}
-				call.usage.OutputTokens = max(call.usage.OutputTokens, (units+3)/4)
+				call.usage.OutputTokens = max(call.usage.OutputTokens, int(math.Ceil(tokens)))
 			}
 		})
 	}
@@ -97,8 +98,8 @@ func reportLiveTokenDelta(ctx context.Context, text string) {
 		return
 	}
 	call.change(func() {
-		call.outputUnits += tokenEstimateUnits(text)
-		call.usage.OutputTokens = call.outputBase + (call.outputUnits+3)/4
+		call.estimatedOutput += estimateOutputTokens(text)
+		call.usage.OutputTokens = call.outputBase + int(math.Ceil(call.estimatedOutput))
 		call.usage.OutputEstimated = true
 	})
 }
@@ -111,7 +112,7 @@ func resetLiveTokenOutput(ctx context.Context) {
 		return
 	}
 	call.change(func() {
-		call.outputBase, call.outputUnits, call.outputReported, call.reasoningReported = 0, 0, false, false
+		call.outputBase, call.estimatedOutput, call.outputReported, call.reasoningReported = 0, 0, false, false
 		call.usage.OutputTokens, call.usage.OutputEstimated, call.usage.ReasoningTokens = 0, true, 0
 	})
 }
@@ -154,7 +155,7 @@ func (call *liveUsageCall) applyUsage(usage TokenUsage) {
 		call.usage.OutputTokens = max(0, usage.CompletionTokens)
 		call.usage.OutputEstimated = usage.Estimated
 		call.outputBase = call.usage.OutputTokens
-		call.outputUnits = 0
+		call.estimatedOutput = 0
 	}
 }
 
@@ -180,18 +181,19 @@ func (call *liveUsageCall) change(update func()) {
 	}
 }
 
-// Accumulate fractional estimates across chunks rather than rounding each
-// chunk. Non-ASCII text (notably Chinese) must not be counted as ASCII / 4.
-func tokenEstimateUnits(text string) int {
-	units := 0
+// Estimate (ASCII + 2.75 * non-ASCII) / 4 by Unicode code point.
+// Both token increments are exact binary fractions, so splitting text into
+// deltas preserves the sum. Only the displayed whole-token count is rounded.
+func estimateOutputTokens(text string) float64 {
+	var tokens float64
 	for _, r := range text {
 		if r < 128 {
-			units++
+			tokens += 0.25
 		} else {
-			units += 4
+			tokens += 2.75 / 4
 		}
 	}
-	return units
+	return tokens
 }
 
 func tokenCountValue(value *int) int {
