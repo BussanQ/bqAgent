@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -144,6 +145,13 @@ type webTurn struct {
 	baseErr      error
 }
 
+// Root-relative opens share delete access on Windows, so a transcript reader
+// can keep reading the old file while the session replaces it.
+func openWebTurnBaseline(s *session.Session) (*os.File, error) {
+	path := s.MessagesPath()
+	return os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
+}
+
 func (j *webTurn) bind(svc *Service, id string) {
 	j.baseMu.Lock()
 	j.mu.Lock()
@@ -158,7 +166,7 @@ func (j *webTurn) bind(svc *Service, id string) {
 		j.baseSession = s
 		j.baseAt = time.Now().UTC()
 		j.baseAgent, err = svc.externalBroker.ActiveAgent(id)
-		file, openErr := os.Open(s.MessagesPath())
+		file, openErr := openWebTurnBaseline(s)
 		if openErr == nil {
 			stat, statErr := file.Stat()
 			if statErr == nil {
@@ -210,7 +218,7 @@ func (j *webTurn) history(ctx context.Context, svc *Service) (map[string]any, er
 		file := j.baseFile
 		if file == nil {
 			var err error
-			file, err = os.Open(j.baseSession.MessagesPath())
+			file, err = openWebTurnBaseline(j.baseSession)
 			if err != nil {
 				return nil, err
 			}
