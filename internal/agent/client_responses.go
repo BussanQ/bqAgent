@@ -484,7 +484,6 @@ func (c *Client) createOpenAIResponseStream(ctx context.Context, model string, m
 		"stream_tool_calls": len(calls), "stream_message_items": len(messageItems),
 	})
 	message.ResponseDiagnostics = string(diagnostics)
-	message.normalizeInlineToolCalls()
 	return message, nil
 }
 
@@ -609,7 +608,6 @@ func assistantFromOpenAIResponse(response openAIResponseEnvelope) AssistantMessa
 		}
 	}
 	message.Content = content.String()
-	message.normalizeInlineToolCalls()
 	return message
 }
 

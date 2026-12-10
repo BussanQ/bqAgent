@@ -301,7 +301,6 @@ func (c *Client) createAnthropicMessageStream(ctx context.Context, model string,
 			Function: FunctionCall{Name: call.name, Arguments: arguments},
 		})
 	}
-	message.normalizeInlineToolCalls()
 	return message, nil
 }
 
@@ -505,7 +504,6 @@ func assistantFromAnthropic(response anthropicResponse) AssistantMessage {
 	}
 	message.Content = content.String()
 	message.Usage = response.Usage.tokenUsage()
-	message.normalizeInlineToolCalls()
 	return message
 }
 

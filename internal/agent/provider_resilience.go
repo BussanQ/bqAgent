@@ -242,6 +242,10 @@ func (c *Client) executeWithResilience(ctx context.Context, model string, option
 			if downgradeAttempt {
 				c.capabilities.disable(cacheKey, providerCapabilityTTL)
 			}
+			// Preserve text in tool-disabled replies, including literal tool markup.
+			if !effectiveOptions.DisableTools {
+				message.normalizeInlineToolCalls()
+			}
 			message.Request = cloneProviderRequestMetadata(metadata)
 			return message, nil
 		}

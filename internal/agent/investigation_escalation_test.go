@@ -33,7 +33,8 @@ func TestInvestigationEscalationDecisionRestoresTools(t *testing.T) {
 			client := &stubClient{responses: investigationResponses(21)}
 			edit := investigationTestCall("edit_file", map[string]any{"path": "a.go", "old_string": "old", "new_string": "new"})
 			edit.ID = "edit"
-			client.responses = append(client.responses, decisionResponse("implement"), AssistantMessage{ToolCalls: []ToolCall{edit}}, AssistantMessage{Content: "done"})
+			decision := AssistantMessage{Content: `{"action":"implement","facts":"a.go:1 handles <tool_call> and </tool_call>","deliverable":"fix the handler","next_step":"edit a.go and run its focused test","blocker":"","report":"confirmed"}`}
+			client.responses = append(client.responses, decision, AssistantMessage{ToolCalls: []ToolCall{edit}}, AssistantMessage{Content: "done"})
 			reads, edits := 0, 0
 			recorder := &capturingRecorder{}
 			app := NewWithOptions(client, "test", Options{Stream: stream, Context: ContextConfig{Enabled: false}, Recorder: recorder, Functions: map[string]tools.Function{
@@ -52,7 +53,7 @@ func TestInvestigationEscalationDecisionRestoresTools(t *testing.T) {
 			for _, history := range [][]map[string]any{result.Messages, recorder.recorded, client.messages[22]} {
 				found := false
 				for _, m := range history {
-					if strings.Contains(contentText(m["content"]), "调查结论：a.go:1") {
+					if strings.Contains(contentText(m["content"]), "调查结论：a.go:1 handles <tool_call> and </tool_call>") {
 						found = true
 					}
 				}
@@ -81,7 +82,9 @@ func TestInvestigationEscalationStopsAfterDecisionBudget(t *testing.T) {
 }
 
 func TestInvestigationEscalationRejectsToolsAndMalformedDecisions(t *testing.T) {
-	for _, response := range []AssistantMessage{{Content: "I'll keep looking"}, {ToolCalls: []ToolCall{{ID: "bad", Function: FunctionCall{Name: "edit_file", Arguments: `{"path":"a.go"}`}}}}, {Content: `{"action":"investigate","facts":"known"}`}} {
+	withNativeCall := decisionResponse("implement")
+	withNativeCall.ToolCalls = []ToolCall{{ID: "bad", Function: FunctionCall{Name: "edit_file", Arguments: `{"path":"a.go"}`}}}
+	for _, response := range []AssistantMessage{{Content: "I'll keep looking"}, withNativeCall, {Content: `{"action":"investigate","facts":"known"}`}} {
 		client := &stubClient{responses: investigationResponses(21)}
 		client.responses = append(client.responses, response)
 		edits := 0

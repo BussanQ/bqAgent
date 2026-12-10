@@ -12,6 +12,7 @@ import (
 )
 
 func TestDisableToolsRequestPayloads(t *testing.T) {
+	const content = `<tool_call>lookup</tool_call>`
 	definitions := []tools.Definition{{Type: "function", Function: tools.FunctionDefinition{
 		Name: "lookup", Description: "d", Parameters: tools.JSONSchema{Type: "object"},
 	}}}
@@ -26,19 +27,20 @@ func TestDisableToolsRequestPayloads(t *testing.T) {
 						if err := json.Unmarshal(raw, &body); err != nil {
 							t.Fatal(err)
 						}
-						payload := providerJSONSuccess(apiType, "ok")
+						payload := providerJSONSuccess(apiType, content)
 						if stream {
-							payload = providerStreamSuccess(apiType, "ok")
+							payload = providerStreamSuccess(apiType, content)
 						}
 						return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}, nil
 					})}, 0)
 					options := ChatCompletionOptions{DisableTools: disable}
 					messages := []map[string]any{{"role": "user", "content": "hi"}}
+					var message AssistantMessage
 					var err error
 					if stream {
-						_, err = client.CreateChatCompletionStreamWithOptions(context.Background(), "m", messages, definitions, options, func(string) {})
+						message, err = client.CreateChatCompletionStreamWithOptions(context.Background(), "m", messages, definitions, options, func(string) {})
 					} else {
-						_, err = client.CreateChatCompletionWithOptions(context.Background(), "m", messages, definitions, options)
+						message, err = client.CreateChatCompletionWithOptions(context.Background(), "m", messages, definitions, options)
 					}
 					if err != nil {
 						t.Fatal(err)
@@ -46,10 +48,16 @@ func TestDisableToolsRequestPayloads(t *testing.T) {
 					choice, hasChoice := body["tool_choice"]
 					_, hasTools := body["tools"]
 					if !disable {
+						if len(message.ToolCalls) != 1 || message.ToolCalls[0].Function.Name != "lookup" {
+							t.Fatalf("inline tool calls = %#v", message.ToolCalls)
+						}
 						if hasChoice || !hasTools {
 							t.Fatalf("normal request changed: %v", body)
 						}
 						return
+					}
+					if len(message.ToolCalls) != 0 || message.Content != content {
+						t.Fatalf("disabled tools response: content = %#v, calls = %#v", message.Content, message.ToolCalls)
 					}
 					if hasTools {
 						t.Fatalf("tools sent while disabled: %v", body["tools"])

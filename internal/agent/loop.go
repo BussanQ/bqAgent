@@ -500,7 +500,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			}
 			return "", updatedMessages, requestErr
 		}
-		message.normalizeInlineToolCalls()
 		if decisionOnly {
 			if inputs != nil {
 				if pending := inputs.TakeSteering(); len(pending) > 0 {
@@ -551,6 +550,7 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			}
 			continue
 		}
+		message.normalizeInlineToolCalls()
 		truncatedToolBatch := message.Completion.OutputTruncated && len(message.ToolCalls) > 0
 		recoveredToolCalls := false
 		if truncatedToolBatch {

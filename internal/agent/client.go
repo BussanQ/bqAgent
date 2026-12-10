@@ -469,7 +469,6 @@ func (c *Client) createChatCompletion(ctx context.Context, model string, message
 	if message.Role == "" {
 		message.Role = "assistant"
 	}
-	message.normalizeInlineToolCalls()
 	return message, nil
 }
 
@@ -695,7 +694,6 @@ func (c *Client) createChatCompletionStream(ctx context.Context, model string, m
 			},
 		})
 	}
-	message.normalizeInlineToolCalls()
 	return message, nil
 }
 
