@@ -65,74 +65,113 @@ func TestInvestigationEscalationDecisionRestoresTools(t *testing.T) {
 	}
 }
 
-func TestInvestigationEscalationStopsAfterDecisionBudget(t *testing.T) {
+func TestInvestigationEscalationContinuesToEditAfterThreeLookups(t *testing.T) {
 	client := &stubClient{responses: investigationResponses(21)}
-	client.responses = append(client.responses, decisionResponse("investigate"))
-	client.responses = append(client.responses, investigationResponses(3)...)
-	client.responses = append(client.responses, decisionResponse("blocked"))
-	reads := 0
-	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{"read_file": func(context.Context, map[string]any) (string, error) { reads++; return "source", nil }}})
-	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "inspect"}}, 40)
-	if err != nil || result.Outcome.Status != turn.Blocked || result.Outcome.Reason != "investigation_stalled" || reads != 24 || len(client.options) != 26 {
-		t.Fatalf("result=%+v err=%v reads=%d calls=%d", result, err, reads, len(client.options))
+	grep := investigationTestCall("grep", map[string]any{"pattern": "handler"})
+	grep.ID = "grep-handler"
+	edit := investigationTestCall("edit_file", map[string]any{"path": "a.go", "old_string": "old", "new_string": "new"})
+	edit.ID = "edit"
+	client.responses = append(client.responses, decisionResponse("investigate"), AssistantMessage{ToolCalls: []ToolCall{grep}})
+	for _, path := range []string{"a.go", "handler.go"} {
+		read := investigationTestCall("read_file", map[string]any{"path": path})
+		read.ID = "read-" + path
+		client.responses = append(client.responses, AssistantMessage{ToolCalls: []ToolCall{read}})
 	}
-	if !client.options[21].DisableTools || !client.options[25].DisableTools {
-		t.Fatal("decision or final report allowed tools")
+	client.responses = append(client.responses, AssistantMessage{ToolCalls: []ToolCall{edit}}, AssistantMessage{Content: "done"})
+
+	reads, greps, edits := 0, 0, 0
+	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
+		"read_file": func(context.Context, map[string]any) (string, error) { reads++; return "source", nil },
+		"grep":      func(context.Context, map[string]any) (string, error) { greps++; return "a.go:1", nil },
+		"edit_file": func(context.Context, map[string]any) (string, error) { edits++; return "edited", nil },
+	}})
+	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "fix handler"}}, 40)
+	if err != nil || result.Outcome.Status != turn.Completed || result.Reply != "done" || reads != 23 || greps != 1 || edits != 1 {
+		t.Fatalf("outcome=%+v reply=%q err=%v reads=%d greps=%d edits=%d", result.Outcome, result.Reply, err, reads, greps, edits)
+	}
+	for i, opt := range client.options {
+		if opt.DisableTools != (i == 21) {
+			t.Fatalf("request %d DisableTools=%v", i, opt.DisableTools)
+		}
 	}
 }
 
-func TestInvestigationEscalationRejectsToolsAndMalformedDecisions(t *testing.T) {
+func TestInvestigationEscalationRetriesMissingNextStep(t *testing.T) {
+	client := &stubClient{responses: investigationResponses(21)}
+	missingNextStep := AssistantMessage{Content: `{"action":"implement","facts":"known","deliverable":"fix handler"}`}
+	edit := investigationTestCall("edit_file", map[string]any{"path": "a.go"})
+	edit.ID = "edit"
+	client.responses = append(client.responses, missingNextStep, decisionResponse("implement"), AssistantMessage{ToolCalls: []ToolCall{edit}}, AssistantMessage{Content: "done"})
+	edits := 0
+	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
+		"read_file": func(context.Context, map[string]any) (string, error) { return "source", nil },
+		"edit_file": func(context.Context, map[string]any) (string, error) { edits++; return "edited", nil },
+	}})
+	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "fix"}}, 30)
+	if err != nil || result.Outcome.Status != turn.Completed || result.Reply != "done" || edits != 1 || len(client.options) != 25 {
+		t.Fatalf("outcome=%+v reply=%q err=%v edits=%d calls=%d", result.Outcome, result.Reply, err, edits, len(client.options))
+	}
+	if !client.options[21].DisableTools || !client.options[22].DisableTools || client.options[23].DisableTools {
+		t.Fatal("tools must be disabled for both decision attempts and restored afterwards")
+	}
+	retryRequest := client.messages[22]
+	if prompt := contentText(retryRequest[len(retryRequest)-1]["content"]); !strings.Contains(prompt, "missing next_step") {
+		t.Fatalf("retry prompt omitted the validation error: %q", prompt)
+	}
+	for _, m := range client.messages[23] {
+		if strings.Contains(contentText(m["content"]), "tools are disabled for this response") {
+			t.Fatal("tool-enabled request retained a decision-only instruction")
+		}
+	}
+}
+
+func TestInvestigationEscalationBlocksAfterFailedRetry(t *testing.T) {
 	withNativeCall := decisionResponse("implement")
 	withNativeCall.ToolCalls = []ToolCall{{ID: "bad", Function: FunctionCall{Name: "edit_file", Arguments: `{"path":"a.go"}`}}}
-	for _, response := range []AssistantMessage{{Content: "I'll keep looking"}, withNativeCall, {Content: `{"action":"investigate","facts":"known"}`}} {
-		client := &stubClient{responses: investigationResponses(21)}
-		client.responses = append(client.responses, response)
-		edits := 0
-		app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
-			"read_file": func(context.Context, map[string]any) (string, error) { return "source", nil },
-			"edit_file": func(context.Context, map[string]any) (string, error) { edits++; return "edited", nil },
-		}})
-		result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "fix"}}, 30)
-		if err != nil || result.Outcome.Status != turn.Blocked || edits != 0 {
-			t.Fatalf("result=%+v err=%v edits=%d", result, err, edits)
-		}
-		for _, m := range result.Messages {
-			if calls, ok := m["tool_calls"].([]ToolCall); ok {
-				for _, call := range calls {
-					if call.ID == "bad" {
-						t.Fatal("unexecuted decision tool saved")
+	truncated := decisionResponse("implement")
+	truncated.Completion.OutputTruncated = true
+	for _, tc := range []struct {
+		name, cause string
+		response    AssistantMessage
+	}{
+		{"malformed", "invalid JSON", AssistantMessage{Content: "I'll keep looking"}},
+		{"native tool call", "native tool call", withNativeCall},
+		{"truncated", "truncated", truncated},
+		{"missing field", "missing blocker", AssistantMessage{Content: `{"action":"investigate","facts":"known","deliverable":"fix","next_step":"inspect handler"}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &stubClient{responses: investigationResponses(21)}
+			client.responses = append(client.responses, tc.response, tc.response, decisionResponse("implement"))
+			edits := 0
+			app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
+				"read_file": func(context.Context, map[string]any) (string, error) { return "source", nil },
+				"edit_file": func(context.Context, map[string]any) (string, error) { edits++; return "edited", nil },
+			}})
+			result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "fix"}}, 30)
+			if err != nil || result.Outcome.Status != turn.Blocked || result.Outcome.Reason != "investigation_decision_invalid" || edits != 0 || len(client.options) != 23 || !strings.Contains(result.Reply, tc.cause) {
+				t.Fatalf("outcome=%+v reply=%q err=%v edits=%d calls=%d", result.Outcome, result.Reply, err, edits, len(client.options))
+			}
+			for _, m := range result.Messages {
+				if calls, ok := m["tool_calls"].([]ToolCall); ok {
+					for _, call := range calls {
+						if call.ID == "bad" {
+							t.Fatal("unexecuted decision tool saved")
+						}
 					}
 				}
 			}
-		}
+		})
 	}
 }
 
-func TestInvestigationEscalationCannotResetWithPromisesOrOpaqueTools(t *testing.T) {
-	for _, tool := range []string{"", "task_update", "bash"} {
-		t.Run(tool, func(t *testing.T) {
-			client := &stubClient{responses: investigationResponses(21)}
-			client.responses = append(client.responses, decisionResponse("implement"))
-			for i := 0; i < 3; i++ {
-				response := AssistantMessage{Content: "I will implement now", Phase: "commentary"}
-				if tool != "" {
-					call := investigationTestCall(tool, map[string]any{"command": fmt.Sprintf("python3 inspect%d.py", i)})
-					call.ID = fmt.Sprint(i)
-					response.ToolCalls = []ToolCall{call}
-				}
-				client.responses = append(client.responses, response)
-			}
-			client.responses = append(client.responses, decisionResponse("blocked"))
-			app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
-				"read_file":   func(context.Context, map[string]any) (string, error) { return "source", nil },
-				"task_update": func(context.Context, map[string]any) (string, error) { return "saved", nil },
-				"bash":        func(context.Context, map[string]any) (string, error) { return "source", nil },
-			}})
-			result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "fix"}}, 40)
-			if err != nil || result.Outcome.Status != turn.Blocked || len(client.options) != 26 || !client.options[25].DisableTools {
-				t.Fatalf("result=%+v err=%v calls=%d", result, err, len(client.options))
-			}
-		})
+func TestInvestigationEscalationStopsOnExplicitBlocker(t *testing.T) {
+	client := &stubClient{responses: append(investigationResponses(21), decisionResponse("blocked"))}
+	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
+		"read_file": func(context.Context, map[string]any) (string, error) { return "source", nil },
+	}})
+	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "fix"}}, 30)
+	if err != nil || result.Outcome.Status != turn.Blocked || result.Outcome.Reason != "investigation_stalled" || len(client.options) != 22 || !strings.Contains(result.Reply, "need the handler signature") {
+		t.Fatalf("outcome=%+v reply=%q err=%v calls=%d", result.Outcome, result.Reply, err, len(client.options))
 	}
 }
 
@@ -170,13 +209,13 @@ func TestInvestigationEscalationReadOnlyCompletion(t *testing.T) {
 }
 
 func TestInvestigationEscalationMilestoneLowersOnlyOneLevel(t *testing.T) {
-	g := investigationGuard{limit: 12, level: 3, rounds: 2, decisionUsed: true}
+	g := investigationGuard{limit: 12, level: investigationDecisionLevel, rounds: 2}
 	investigationTestRound(&g, guardCall("write_file", `{"path":"/tmp/plan","content":"todo"}`), "ok", true)
 	if g.level != 3 {
 		t.Fatal("temporary output reset escalation")
 	}
 	investigationTestRound(&g, guardCall("edit_file", `{"path":"a.go"}`), "ok", true)
-	if g.level != 2 || g.rounds != 0 || g.decisionUsed {
+	if g.level != 2 || g.rounds != 0 || g.decisionPending {
 		t.Fatalf("guard=%+v", g)
 	}
 	investigationTestRound(&g, guardCall("bash", `{"command":"go test ./x -run '^TestOne$'"}`), "ok", true)

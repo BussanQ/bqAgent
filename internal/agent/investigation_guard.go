@@ -11,7 +11,8 @@ const (
 	// DefaultInvestigationRoundLimit is the number of read-only investigation
 	// rounds after which the model is reminded to converge.
 	DefaultInvestigationRoundLimit = 12
-	investigationRecoveryPrompt    = "Investigation checkpoint: summarize the facts already established and name the specific unresolved question that each further lookup will answer. If enough evidence is available for the authorized implementation, take the smallest concrete implementation step now. For review, analysis, or other read-only work, synthesize the findings or perform only the focused lookup needed to resolve a named uncertainty; do not edit files merely to show progress. If genuinely blocked, explain the concrete missing information or authorization. Do not treat this reminder as permission, a requirement to run tests, or a reason to stop unfinished work. Avoid rereading unchanged regions or merely changing search parameters."
+	investigationDecisionLevel     = 3
+	investigationRecoveryPrompt    = "Investigation checkpoint: summarize the facts already established and name the specific unresolved question that each further lookup will answer. If enough evidence is available for the authorized implementation, name the file or component to change next and take the smallest concrete implementation step now. For review, analysis, or other read-only work, synthesize the findings or perform only the focused lookup needed to resolve a named uncertainty; do not edit files merely to show progress. If genuinely blocked, explain the concrete missing information or authorization. Do not treat this reminder as permission, a requirement to run tests, or a reason to stop unfinished work. Avoid rereading unchanged regions or merely changing search parameters."
 )
 
 // Investigation escalates independently of exact duplicate-call protection.
@@ -22,12 +23,10 @@ type investigationGuard struct {
 	investigating, milestone bool
 	verified, edited         bool
 	decisionPending          bool
-	decisionUsed, exhausted  bool
+	decisionRetryError       string
 }
 
-const investigationDecisionPrompt = `Investigation decision checkpoint: tools are disabled for this response. Return only one JSON object with these string fields: action (implement, investigate, blocked, or complete), facts (established facts and evidence locations), deliverable (the smallest next deliverable), next_step (a concrete action and its verification), blocker (the specific unanswered question or missing prerequisite), and report (a user-facing explanation or completed analysis in the user's language). Preserve all user requirements. Choose implement when enough is known; prefer edit_file/write_file for concrete changes because opaque shell commands do not establish progress. Choose investigate only for one named uncertainty that changes the implementation or conclusion, with at most three further tool rounds. Choose blocked only for a concrete obstacle, not routine choices or failed bookkeeping. Choose complete only when the requested work or read-only analysis is actually delivered in report. Do not edit files merely to show progress, invent a requirement to test, or claim unfinished work is complete.`
-
-const investigationStopPrompt = `Investigation recovery exhausted: the decision did not lead to a concrete step within the remaining tool budget. Tools remain disabled. Return the same JSON decision object, using action=blocked and report to explain the lack of progress, established facts, completed changes, verification results, remaining work, and the specific next step or obstacle. Do not ask for permission for routine implementation choices. This is an incomplete checkpoint, not successful task completion.`
+const investigationDecisionPrompt = `Investigation decision checkpoint: tools are disabled for this response. Return only one JSON object with these string fields: action (implement, investigate, blocked, or complete), facts (established facts and evidence locations), deliverable (the smallest next deliverable), next_step (a concrete action and its verification), blocker (the specific unanswered question or missing prerequisite), and report (a user-facing explanation or completed analysis in the user's language). Preserve all user requirements. Choose implement when enough is known; prefer edit_file/write_file for concrete changes because opaque shell commands do not establish progress. Choose investigate only for one named uncertainty that changes the implementation or conclusion. Choose blocked only for a concrete obstacle, not routine choices or failed bookkeeping. Choose complete only when the requested work or read-only analysis is actually delivered in report. Do not edit files merely to show progress, invent a requirement to test, or claim unfinished work is complete.`
 
 type investigationDecision struct {
 	Action      string `json:"action"`
@@ -41,26 +40,36 @@ type investigationDecision struct {
 func parseInvestigationDecision(text string) (investigationDecision, error) {
 	var decision investigationDecision
 	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &decision); err != nil {
-		return decision, err
+		if typeErr, ok := err.(*json.UnmarshalTypeError); ok && typeErr.Field != "" {
+			return decision, fmt.Errorf("field %q must be a string", typeErr.Field)
+		}
+		return decision, fmt.Errorf("invalid JSON decision: %w", err)
 	}
-	if strings.TrimSpace(decision.Facts) == "" {
-		return decision, fmt.Errorf("missing established facts")
+	switch {
+	case strings.TrimSpace(decision.Action) == "":
+		return decision, fmt.Errorf("missing action")
+	case strings.TrimSpace(decision.Facts) == "":
+		return decision, fmt.Errorf("missing facts")
 	}
 	switch decision.Action {
 	case "implement", "investigate":
-		if strings.TrimSpace(decision.Deliverable) == "" || strings.TrimSpace(decision.NextStep) == "" || decision.Action == "investigate" && strings.TrimSpace(decision.Blocker) == "" {
-			return decision, fmt.Errorf("missing deliverable, next step, or investigation question")
+		switch {
+		case strings.TrimSpace(decision.Deliverable) == "":
+			return decision, fmt.Errorf("missing deliverable")
+		case strings.TrimSpace(decision.NextStep) == "":
+			return decision, fmt.Errorf("missing next_step")
+		case decision.Action == "investigate" && strings.TrimSpace(decision.Blocker) == "":
+			return decision, fmt.Errorf("missing blocker: name the uncertainty to investigate")
 		}
-	case "blocked":
-		if strings.TrimSpace(decision.Blocker) == "" || strings.TrimSpace(decision.Report) == "" {
-			return decision, fmt.Errorf("missing blocker or report")
-		}
-	case "complete":
-		if strings.TrimSpace(decision.Report) == "" {
-			return decision, fmt.Errorf("missing completed report")
+	case "blocked", "complete":
+		switch {
+		case decision.Action == "blocked" && strings.TrimSpace(decision.Blocker) == "":
+			return decision, fmt.Errorf("missing blocker")
+		case strings.TrimSpace(decision.Report) == "":
+			return decision, fmt.Errorf("missing report")
 		}
 	default:
-		return decision, fmt.Errorf("invalid investigation action %q", decision.Action)
+		return decision, fmt.Errorf("invalid action: expected implement, investigate, blocked, or complete")
 	}
 	return decision, nil
 }
@@ -147,37 +156,34 @@ func (g *investigationGuard) finishRound() string {
 	if g.milestone {
 		g.level = max(0, g.level-1)
 		g.rounds = 0
-		g.decisionPending, g.decisionUsed, g.exhausted = false, false, false
+		g.decisionPending, g.decisionRetryError = false, ""
 		return ""
 	}
-	// After a decision, every tool round spends the small recovery budget,
-	// including bookkeeping and opaque shell commands that evade classification.
-	if !g.investigating && !g.decisionUsed {
+	if !g.investigating || g.decisionPending {
 		return ""
 	}
 	g.rounds++
-	threshold := max(1, g.limit/(1<<min(g.level, 2)))
-	if g.decisionUsed {
-		threshold = min(3, threshold)
+	threshold := g.limit
+	if g.level < investigationDecisionLevel {
+		threshold = max(1, g.limit/(1<<g.level))
 	}
 	if g.rounds < threshold {
 		return ""
 	}
 	g.rounds = 0
-	if g.decisionUsed {
-		g.decisionPending, g.exhausted = true, true
-		return investigationStopPrompt
+	// After a decision, continued investigation gets ordinary reminders at
+	// the original interval. Only a new investigation stage escalates again.
+	if g.level < investigationDecisionLevel {
+		g.level++
+		switch g.level {
+		case 2:
+			return investigationRecoveryPrompt + " Second checkpoint: choose one smallest deliverable now. Preserve the other requirements as remaining work; stop expanding scope. Each further lookup must resolve a named uncertainty that directly blocks that deliverable."
+		case investigationDecisionLevel:
+			g.decisionPending = true
+			return ""
+		}
 	}
-	g.level++
-	switch g.level {
-	case 1:
-		return fmt.Sprintf("%s Observed %d investigation rounds. Record established facts, the remaining uncertainty, and the next verifiable action.", investigationRecoveryPrompt, threshold)
-	case 2:
-		return investigationRecoveryPrompt + " Second checkpoint: choose one smallest deliverable now. Preserve the other requirements as remaining work; stop expanding scope. Each further lookup must resolve a named uncertainty that directly blocks that deliverable."
-	default:
-		g.decisionPending = true
-		return investigationDecisionPrompt
-	}
+	return fmt.Sprintf("%s Observed %d investigation rounds. Record established facts, the remaining uncertainty, and the next verifiable action.", investigationRecoveryPrompt, threshold)
 }
 
 var sedReadCommand = regexp.MustCompile(`\bsed\s+-n\s+(?:'[0-9]+(?:,[0-9]+)?p'|"[0-9]+(?:,[0-9]+)?p"|[0-9]+(?:,[0-9]+)?p)`)

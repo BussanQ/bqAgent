@@ -367,14 +367,16 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		completionOptions := ChatCompletionOptions{ReasoningEffort: a.reasoningEffort, ServiceTier: a.serviceTier, DisableTools: decisionOnly}
 		if decisionOnly {
 			definitions = nil
-			a.writeProgress("调查多次未收敛，已暂停工具调用，要求模型先给出决策。")
+			if loopGuard.investigation.decisionRetryError == "" {
+				a.writeProgress("调查多次未收敛，已暂停工具调用，要求模型先给出决策。")
+			}
 		}
 		completionOptions.PromptCache = buildPromptCacheOptions(a.apiType, a.model, a.prompt, definitions, completionOptions)
 		var decisionTail []map[string]any
 		if decisionOnly {
 			prompt := investigationDecisionPrompt
-			if loopGuard.investigation.exhausted {
-				prompt += "\n" + investigationStopPrompt
+			if reason := loopGuard.investigation.decisionRetryError; reason != "" {
+				prompt += "\nThe previous response failed validation: " + reason + ". Correct this issue and return one JSON decision object."
 			}
 			decisionTail = []map[string]any{{"role": "developer", "content": prompt}}
 		}
@@ -386,7 +388,12 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			return "", updatedMessages, recordErr
 		}
 		messages = requestMessages
-		updatedMessages = requestMessages
+		if decisionOnly {
+			// Keep the budgeted history and task context without the request-only prompt.
+			end := len(messages) - len(decisionTail)
+			messages = messages[:end:end]
+		}
+		updatedMessages = messages
 		var (
 			message    AssistantMessage
 			requestErr error
@@ -513,22 +520,34 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 				}
 			}
 			decision, decisionErr := parseInvestigationDecision(contentText(message.Content))
-			invalid := decisionErr != nil || len(message.ToolCalls) > 0 || message.Completion.OutputTruncated
+			switch {
+			case len(message.ToolCalls) > 0:
+				decisionErr = errors.New("response contained a native tool call while tools were disabled")
+			case message.Completion.OutputTruncated:
+				decisionErr = errors.New("decision response was truncated")
+			}
+			if decisionErr != nil && loopGuard.investigation.decisionRetryError == "" {
+				loopGuard.investigation.decisionRetryError = decisionErr.Error()
+				a.writeProgress("调查决策校验失败，将重试一次。校验错误：" + decisionErr.Error())
+				continue
+			}
 			text := decision.Report
-			if invalid {
-				text = "调查多次未收敛，模型未能提供有效决策，本轮已暂停。已有工具结果和修改保存在会话中；任务尚未完成，请根据最后的证据继续最小实现或补充具体阻塞信息。"
-			} else if decision.Action == "implement" || decision.Action == "investigate" {
+			var stopReason string
+			switch {
+			case decisionErr != nil:
+				stopReason = "investigation_decision_invalid"
+				text = fmt.Sprintf("调查决策重试后仍未通过校验，任务尚未完成。\n\n首次校验：%s\n重试校验：%v", loopGuard.investigation.decisionRetryError, decisionErr)
+			case decision.Action == "blocked":
+				stopReason = "investigation_stalled"
+				text = "任务尚未完成。\n\n具体阻塞：" + decision.Blocker + "\n\n" + decision.Report
+			case decision.Action == "implement" || decision.Action == "investigate":
 				text = fmt.Sprintf("调查结论：%s\n本阶段交付：%s\n下一步：%s", decision.Facts, decision.Deliverable, decision.NextStep)
 				if decision.Blocker != "" {
 					text += "\n待解决问题：" + decision.Blocker
 				}
 			}
-			stop := invalid || loopGuard.investigation.exhausted || decision.Action == "blocked"
-			if stop {
-				setTurnStop(ctx, turn.Blocked, "investigation_stalled")
-				if !invalid {
-					text = "本轮调查未能继续推进，任务尚未完成。\n\n" + text
-				}
+			if stopReason != "" {
+				setTurnStop(ctx, turn.Blocked, stopReason)
 			}
 			decisionMessage := map[string]any{"role": "assistant", "content": text, "phase": "commentary"}
 			updatedMessages = append(updatedMessages, decisionMessage)
@@ -536,14 +555,13 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 				return "", updatedMessages, err
 			}
 			state.emit(itemID, "message.completed", "commentary", text)
-			if stop || decision.Action == "complete" {
+			if stopReason != "" || decision.Action == "complete" {
 				state.finalItem = itemID
 				return text, updatedMessages, nil
 			}
 			loopGuard.investigation.decisionPending = false
-			loopGuard.investigation.decisionUsed = true
-			loopGuard.investigation.rounds = 0
-			updatedMessages, err = a.appendContinuation(updatedMessages, "Execute the recorded decision now. Tools are available again. Resolve only the named uncertainty or take the smallest authorized implementation step; do not expand scope. The remaining recovery budget is at most three tool rounds without concrete progress.")
+			loopGuard.investigation.decisionRetryError = ""
+			updatedMessages, err = a.appendContinuation(updatedMessages, "Execute the recorded decision now. Tools are available again. Resolve the named uncertainty or take the smallest authorized implementation step. Once you have enough evidence, proceed with the implementation or deliver the requested analysis.")
 			messages = updatedMessages
 			if err != nil {
 				return "", updatedMessages, err
@@ -605,12 +623,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 				}
 			}
 			if reason := a.continuationReason(ctx, message); reason != "" {
-				if loopGuard.investigation.decisionUsed {
-					loopGuard.investigation.beginRound()
-					if prompt := loopGuard.investigation.finishRound(); prompt != "" {
-						reason = prompt
-					}
-				}
 				if strings.TrimSpace(message.FinalContent()) != "" {
 					emptyFinalRecoveries = 0
 				}
