@@ -140,7 +140,7 @@ type Options struct {
 	Context         ContextConfig
 	Stage           StageConfig
 	// InvestigationRoundLimit sets the first convergence budget; subsequent
-	// budgets halve toward a tool-free decision. Zero defaults; negative disables.
+	// intervals halve toward a decision reminder. Zero defaults; negative disables.
 	InvestigationRoundLimit int
 	BashJobs                tools.BashJobOptions
 	ReasoningEffort         ReasoningEffort
@@ -362,25 +362,10 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		if a.stageConfig.ImmediateProgress {
 			a.writeStageProgress(selectModelProgressMessage(modelProgressMessages))
 		}
-		decisionOnly := loopGuard.investigation.decisionPending
 		definitions := loopGuard.filterDefinitions(a.toolDefinitionsForRun())
-		completionOptions := ChatCompletionOptions{ReasoningEffort: a.reasoningEffort, ServiceTier: a.serviceTier, DisableTools: decisionOnly}
-		if decisionOnly {
-			definitions = nil
-			if loopGuard.investigation.decisionRetryError == "" {
-				a.writeProgress("调查多次未收敛，已暂停工具调用，要求模型先给出决策。")
-			}
-		}
+		completionOptions := ChatCompletionOptions{ReasoningEffort: a.reasoningEffort, ServiceTier: a.serviceTier}
 		completionOptions.PromptCache = buildPromptCacheOptions(a.apiType, a.model, a.prompt, definitions, completionOptions)
-		var decisionTail []map[string]any
-		if decisionOnly {
-			prompt := investigationDecisionPrompt
-			if reason := loopGuard.investigation.decisionRetryError; reason != "" {
-				prompt += "\nThe previous response failed validation: " + reason + ". Correct this issue and return one JSON decision object."
-			}
-			decisionTail = []map[string]any{{"role": "developer", "content": prompt}}
-		}
-		requestMessages, _, budgetErr := a.buildRequestMessagesWithTail(explorationCtx, messages, definitions, completionOptions, decisionTail)
+		requestMessages, _, budgetErr := a.buildRequestMessagesChecked(explorationCtx, messages, definitions, completionOptions)
 		if budgetErr != nil {
 			return "", updatedMessages, budgetErr
 		}
@@ -388,11 +373,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			return "", updatedMessages, recordErr
 		}
 		messages = requestMessages
-		if decisionOnly {
-			// Keep the budgeted history and task context without the request-only prompt.
-			end := len(messages) - len(decisionTail)
-			messages = messages[:end:end]
-		}
 		updatedMessages = messages
 		var (
 			message    AssistantMessage
@@ -405,9 +385,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		if a.stream {
 			onChunk := func(chunk string) {
 				streamedText.WriteString(chunk)
-				if decisionOnly {
-					return // Display the parsed report rather than the control response.
-				}
 				state.emit(itemID, "message.updated", "draft", streamedText.String())
 				if a.messageSink != nil {
 					return
@@ -492,9 +469,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			if strings.TrimSpace(partial) != "" {
 				// Only preserve visible text, never incomplete or unexecuted tool calls.
 				text := "[未完成的回复：生成过程中断，以下内容仅为已收到的部分，不代表任务已完成。]\n\n" + partial
-				if decisionOnly {
-					text = "[调查决策生成中断，任务尚未完成。已收到的决策草稿：]\n\n" + partial
-				}
 				draft := map[string]any{"role": "assistant", "content": text, "phase": "commentary"}
 				updatedMessages = append(updatedMessages, draft)
 				if saveErr := a.recordMessages(draft); saveErr != nil {
@@ -506,67 +480,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 				return a.finishStageCheckpoint(ctx, updatedMessages, "stage time budget reached", actualIterations)
 			}
 			return "", updatedMessages, requestErr
-		}
-		if decisionOnly {
-			if inputs != nil {
-				if pending := inputs.TakeSteering(); len(pending) > 0 {
-					loopGuard.investigation.reset()
-					updatedMessages, err = a.appendTurnInputs(ctx, updatedMessages, pending, false)
-					messages = updatedMessages
-					if err != nil {
-						return "", updatedMessages, err
-					}
-					continue
-				}
-			}
-			decision, decisionErr := parseInvestigationDecision(contentText(message.Content))
-			switch {
-			case len(message.ToolCalls) > 0:
-				decisionErr = errors.New("response contained a native tool call while tools were disabled")
-			case message.Completion.OutputTruncated:
-				decisionErr = errors.New("decision response was truncated")
-			}
-			if decisionErr != nil && loopGuard.investigation.decisionRetryError == "" {
-				loopGuard.investigation.decisionRetryError = decisionErr.Error()
-				a.writeProgress("调查决策校验失败，将重试一次。校验错误：" + decisionErr.Error())
-				continue
-			}
-			text := decision.Report
-			var stopReason string
-			switch {
-			case decisionErr != nil:
-				stopReason = "investigation_decision_invalid"
-				text = fmt.Sprintf("调查决策重试后仍未通过校验，任务尚未完成。\n\n首次校验：%s\n重试校验：%v", loopGuard.investigation.decisionRetryError, decisionErr)
-			case decision.Action == "blocked":
-				stopReason = "investigation_stalled"
-				text = "任务尚未完成。\n\n具体阻塞：" + decision.Blocker + "\n\n" + decision.Report
-			case decision.Action == "implement" || decision.Action == "investigate":
-				text = fmt.Sprintf("调查结论：%s\n本阶段交付：%s\n下一步：%s", decision.Facts, decision.Deliverable, decision.NextStep)
-				if decision.Blocker != "" {
-					text += "\n待解决问题：" + decision.Blocker
-				}
-			}
-			if stopReason != "" {
-				setTurnStop(ctx, turn.Blocked, stopReason)
-			}
-			decisionMessage := map[string]any{"role": "assistant", "content": text, "phase": "commentary"}
-			updatedMessages = append(updatedMessages, decisionMessage)
-			if err := a.recordMessages(decisionMessage); err != nil {
-				return "", updatedMessages, err
-			}
-			state.emit(itemID, "message.completed", "commentary", text)
-			if stopReason != "" || decision.Action == "complete" {
-				state.finalItem = itemID
-				return text, updatedMessages, nil
-			}
-			loopGuard.investigation.decisionPending = false
-			loopGuard.investigation.decisionRetryError = ""
-			updatedMessages, err = a.appendContinuation(updatedMessages, "Execute the recorded decision now. Tools are available again. Resolve the named uncertainty or take the smallest authorized implementation step. Once you have enough evidence, proceed with the implementation or deliver the requested analysis.")
-			messages = updatedMessages
-			if err != nil {
-				return "", updatedMessages, err
-			}
-			continue
 		}
 		message.normalizeInlineToolCalls()
 		truncatedToolBatch := message.Completion.OutputTruncated && len(message.ToolCalls) > 0

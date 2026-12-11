@@ -87,8 +87,7 @@ type ChatCompletionOptions struct {
 	ResponseFormat  map[string]any
 	ReasoningEffort ReasoningEffort
 	PromptCache     PromptCacheOptions
-	// DisableTools makes the call a tool-free decision turn: no tool
-	// definitions are sent and tool_choice is "none".
+	// DisableTools omits tool definitions and requests tool_choice "none".
 	DisableTools bool
 }
 

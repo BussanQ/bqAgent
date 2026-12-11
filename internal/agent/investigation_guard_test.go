@@ -38,17 +38,13 @@ func TestInvestigationVariedSearchesAndCooldown(t *testing.T) {
 			}
 		}
 		prompt := guard.investigation.finishRound()
-		if (prompt != "") != (i == 12 || i == 18 || i == 33) {
+		if (prompt != "") != (i == 12 || i == 18 || i == 21 || i == 33) {
 			t.Fatalf("round %d prompt=%q", i, prompt)
 		}
-		if guard.investigation.decisionPending != (i == 21) {
-			t.Fatalf("round %d decisionPending=%v", i, guard.investigation.decisionPending)
+		if (prompt == investigationDecisionPrompt) != (i == 21) {
+			t.Fatalf("round %d unexpected decision reminder: %q", i, prompt)
 		}
-		if i == 21 {
-			// A valid decision resumes normal tool calls at the current level.
-			guard.investigation.decisionPending = false
-		}
-		if prompt != "" {
+		if prompt != "" && i != 21 {
 			for _, required := range []string{"specific unresolved question", "authorized implementation", "read-only work", "do not edit files", "missing information or authorization", "requirement to run tests"} {
 				if !strings.Contains(prompt, required) {
 					t.Fatalf("missing %q in prompt", required)

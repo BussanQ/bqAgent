@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -22,57 +21,9 @@ type investigationGuard struct {
 	rounds, level            int
 	investigating, milestone bool
 	verified, edited         bool
-	decisionPending          bool
-	decisionRetryError       string
 }
 
-const investigationDecisionPrompt = `Investigation decision checkpoint: tools are disabled for this response. Return only one JSON object with these string fields: action (implement, investigate, blocked, or complete), facts (established facts and evidence locations), deliverable (the smallest next deliverable), next_step (a concrete action and its verification), blocker (the specific unanswered question or missing prerequisite), and report (a user-facing explanation or completed analysis in the user's language). Preserve all user requirements. Choose implement when enough is known; prefer edit_file/write_file for concrete changes because opaque shell commands do not establish progress. Choose investigate only for one named uncertainty that changes the implementation or conclusion. Choose blocked only for a concrete obstacle, not routine choices or failed bookkeeping. Choose complete only when the requested work or read-only analysis is actually delivered in report. Do not edit files merely to show progress, invent a requirement to test, or claim unfinished work is complete.`
-
-type investigationDecision struct {
-	Action      string `json:"action"`
-	Facts       string `json:"facts"`
-	Deliverable string `json:"deliverable"`
-	NextStep    string `json:"next_step"`
-	Blocker     string `json:"blocker"`
-	Report      string `json:"report"`
-}
-
-func parseInvestigationDecision(text string) (investigationDecision, error) {
-	var decision investigationDecision
-	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &decision); err != nil {
-		if typeErr, ok := err.(*json.UnmarshalTypeError); ok && typeErr.Field != "" {
-			return decision, fmt.Errorf("field %q must be a string", typeErr.Field)
-		}
-		return decision, fmt.Errorf("invalid JSON decision: %w", err)
-	}
-	switch {
-	case strings.TrimSpace(decision.Action) == "":
-		return decision, fmt.Errorf("missing action")
-	case strings.TrimSpace(decision.Facts) == "":
-		return decision, fmt.Errorf("missing facts")
-	}
-	switch decision.Action {
-	case "implement", "investigate":
-		switch {
-		case strings.TrimSpace(decision.Deliverable) == "":
-			return decision, fmt.Errorf("missing deliverable")
-		case strings.TrimSpace(decision.NextStep) == "":
-			return decision, fmt.Errorf("missing next_step")
-		case decision.Action == "investigate" && strings.TrimSpace(decision.Blocker) == "":
-			return decision, fmt.Errorf("missing blocker: name the uncertainty to investigate")
-		}
-	case "blocked", "complete":
-		switch {
-		case decision.Action == "blocked" && strings.TrimSpace(decision.Blocker) == "":
-			return decision, fmt.Errorf("missing blocker")
-		case strings.TrimSpace(decision.Report) == "":
-			return decision, fmt.Errorf("missing report")
-		}
-	default:
-		return decision, fmt.Errorf("invalid action: expected implement, investigate, blocked, or complete")
-	}
-	return decision, nil
-}
+const investigationDecisionPrompt = "Investigation decision checkpoint: based on the evidence, take the smallest authorized implementation step now, or use a focused lookup if its answer changes that step. For read-only work, deliver the findings when ready. If genuinely blocked, explain the specific obstacle. Tools remain available; no separate decision response is needed."
 
 // investigationRoundLimit resolves the Options value: zero selects the
 // default, a negative value disables the reminder.
@@ -156,10 +107,9 @@ func (g *investigationGuard) finishRound() string {
 	if g.milestone {
 		g.level = max(0, g.level-1)
 		g.rounds = 0
-		g.decisionPending, g.decisionRetryError = false, ""
 		return ""
 	}
-	if !g.investigating || g.decisionPending {
+	if !g.investigating {
 		return ""
 	}
 	g.rounds++
@@ -171,16 +121,15 @@ func (g *investigationGuard) finishRound() string {
 		return ""
 	}
 	g.rounds = 0
-	// After a decision, continued investigation gets ordinary reminders at
-	// the original interval. Only a new investigation stage escalates again.
+	// After the decision reminder, continued investigation gets ordinary
+	// reminders at the original interval until progress lowers the level.
 	if g.level < investigationDecisionLevel {
 		g.level++
 		switch g.level {
 		case 2:
 			return investigationRecoveryPrompt + " Second checkpoint: choose one smallest deliverable now. Preserve the other requirements as remaining work; stop expanding scope. Each further lookup must resolve a named uncertainty that directly blocks that deliverable."
 		case investigationDecisionLevel:
-			g.decisionPending = true
-			return ""
+			return investigationDecisionPrompt
 		}
 	}
 	return fmt.Sprintf("%s Observed %d investigation rounds. Record established facts, the remaining uncertainty, and the next verifiable action.", investigationRecoveryPrompt, threshold)
