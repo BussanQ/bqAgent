@@ -551,6 +551,29 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			}
 			finalContent := message.FinalContent()
 			if message.Content != nil && strings.TrimSpace(finalContent) != "" {
+				if state.canAcceptFollowUp() {
+					if outputErr := a.checkRequestedOutputFiles(explorationCtx); outputErr != nil {
+						if err := ctx.Err(); err != nil {
+							return "", updatedMessages, err
+						}
+						state.emit(itemID, "message.completed", "commentary", finalContent)
+						text := "交付文件检查未通过，任务尚未完成：" + outputErr.Error()
+						updatedMessages, err = a.appendContinuation(updatedMessages, text)
+						messages = updatedMessages
+						if err != nil {
+							return "", updatedMessages, err
+						}
+						if reason := a.stageBoundaryReason(iteration+1, explorationCtx); reason != "" {
+							return a.finishStageCheckpoint(ctx, updatedMessages, reason, actualIterations)
+						}
+						if iteration+1 >= maxIterations {
+							setTurnStop(ctx, turn.BudgetLimited, "max_iterations")
+							return text, updatedMessages, nil
+						}
+						a.writeProgress(text)
+						continue
+					}
+				}
 				if inputs != nil && canContinue && state.canAcceptFollowUp() {
 					if pending := inputs.Finish(); len(pending) > 0 {
 						state.emit(itemID, "message.completed", "commentary", finalContent)

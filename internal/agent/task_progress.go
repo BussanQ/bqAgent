@@ -79,6 +79,11 @@ func (a *Agent) installTaskTool() {
 		if err = verifyCompletionEvidence(run, next); err != nil {
 			return "", err
 		}
+		if next.Status == "completed" && !next.IsAnalysis() {
+			if err := a.checkRequestedOutputFiles(ctx); err != nil {
+				return "", fmt.Errorf("required output file check failed: %w", err)
+			}
+		}
 		unchanged := a.task != nil && sameTaskState(*a.task, next)
 		if !unchanged {
 			if err = a.taskStore.SaveTaskState(next); err != nil {

@@ -382,7 +382,14 @@ func hardPruneMessagesToBudget(messages []map[string]any, targetTokens int) []ma
 		if userBudget < 1 {
 			userBudget = 1
 		}
-		reservedUser = truncateMessageGroupToBudget(messages[latestUserIndex:latestUserIndex+1], userBudget)
+		original := messages[latestUserIndex : latestUserIndex+1]
+		// Explicit file tasks keep the original request, including format and
+		// constraints in the middle that neither truncation nor a summary preserves.
+		if len(requestedOutputPaths(contentText(original[0]["content"]))) > 0 {
+			reservedUser = duplicateMessages(original)
+		} else {
+			reservedUser = truncateMessageGroupToBudget(original, userBudget)
+		}
 		if len(reservedUser) == 0 {
 			// A tiny target must never erase the task. Let the caller reject an
 			// impossible hard limit instead of silently sending only instructions.
