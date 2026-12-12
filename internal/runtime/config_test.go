@@ -9,8 +9,8 @@ import (
 )
 
 func TestConfigFromEnvParsesStreamIdleTimeout(t *testing.T) {
-	if got := ConfigFromEnv(func(string) string { return "" }).StreamIdleTimeout; got != agent.DefaultStreamIdleTimeout {
-		t.Fatalf("default StreamIdleTimeout = %s, want %s", got, agent.DefaultStreamIdleTimeout)
+	if got := ConfigFromEnv(func(string) string { return "" }).StreamIdleTimeout; got != 5*time.Minute {
+		t.Fatalf("default StreamIdleTimeout = %s, want 5m", got)
 	}
 	configured := ConfigFromEnv(func(key string) string {
 		if key == "LLM_STREAM_IDLE_TIMEOUT" {

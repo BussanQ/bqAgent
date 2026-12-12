@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	DefaultStreamIdleTimeout = 2 * time.Minute
+	DefaultStreamIdleTimeout = 5 * time.Minute
 	providerRetryBaseDelay   = time.Second
 	providerRetryJitter      = 250 * time.Millisecond
 	providerMaxRetries       = 4

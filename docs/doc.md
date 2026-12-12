@@ -131,7 +131,7 @@ set LLM_API_KEY=your-key-here
 | `LLM_BASE_URL` | 供应商默认值 | 通用供应商端点覆盖。 |
 | `LLM_MODEL` | 空 | 内置 LLM 使用的模型 ID，需要显式配置。 |
 | `LLM_MODELS` | 空 | 同一供应商下可切换的模型列表，逗号分隔；支持 `别名=模型ID`。聊天中使用 `/model` 查看，`/model <名称或别名>` 切换当前会话，`/model default` 恢复默认。 |
-| `LLM_STREAM_IDLE_TIMEOUT` | `2m` | 流式模型请求连续无响应头或响应体字节时的 idle watchdog；使用 Go duration 格式，设为 `0` 禁用。 |
+| `LLM_STREAM_IDLE_TIMEOUT` | `5m` | 流式模型请求连续无响应头或响应体字节时的 idle watchdog；使用 Go duration 格式，设为 `0` 禁用。 |
 | `LLM_STREAM_PROGRESS_TIMEOUT` | `10m` | 普通模型生成流连续无正文、推理或工具调用进展时终止当前请求尝试；心跳和空增量不续期。超时与网络瞬时错误共享最多 4 次自动重试额度，按 1、2、4、8 秒指数退避并附加 0–250 毫秒随机抖动，每次尝试重新计时；用户取消或外层截止不重试。使用 Go duration 格式，`0` 禁用；不影响原生搜索流。停滞 30 秒后显示等待时长，`[ModelWait]` 日志记录最近网络活动、心跳和流事件。 |
 | `OPENAI_API_TYPE` | — | `LLM_API_TYPE` 的兼容别名。 |
 | `OPENAI_API_KEY` | — | OpenAI 兼容 API Key 回退值。 |
@@ -181,7 +181,7 @@ LLM_MODEL=claude-sonnet-4-5
 
 Magpie 的 Messages 搜索使用流式请求。收到完整、相互匹配的搜索调用和结果块，且结果包含有效来源 URL 后，立即将来源列表返回主模型并关闭该搜索请求，不再等待网关继续搜索或生成摘要。主模型可按需抓取来源页面作答；搜索前的计划文字不会冒充搜索结论。仍兼容网关返回完整 JSON；不完整结果、无来源或服务端搜索错误继续走原有回退。提前返回时仅累计流中已经上报的 token 用量。
 
-Magpie Responses 搜索失败时，直接回退到已有的 Tavily / Firecrawl 配置，不再尝试 Messages。Anthropic 和 Chat Completions 的 Messages 搜索失败后也直接回退到搜索 API。原生搜索不额外设置固定总超时，各次尝试继承调用方的取消信号和主动设置的 deadline；任务取消或调用方 deadline 到期时不再回退。流式请求复用 `LLM_STREAM_IDLE_TIMEOUT`（默认 `2m`，`0` 禁用）：等待响应头或连续收不到响应体字节时触发，数据和心跳会续期；空闲超时仍可触发搜索回退。非流式请求保留 HTTP 客户端自身的超时。原生搜索明确不受支持的结果在当前客户端内按模型缓存 30 分钟，Magpie Responses 同样遵循该缓存；其他协议保留的 Magpie Messages 代搜入口不受该缓存影响。缺少可用搜索能力且两个搜索 Key 均为空时禁用 `web_search`；限流、网络故障和单次无结果不缓存为不支持。非 Magpie 的 Chat Completions 仍使用搜索 API，`web_fetch` 不受影响。
+Magpie Responses 搜索失败时，直接回退到已有的 Tavily / Firecrawl 配置，不再尝试 Messages。Anthropic 和 Chat Completions 的 Messages 搜索失败后也直接回退到搜索 API。原生搜索不额外设置固定总超时，各次尝试继承调用方的取消信号和主动设置的 deadline；任务取消或调用方 deadline 到期时不再回退。流式请求复用 `LLM_STREAM_IDLE_TIMEOUT`（默认 `5m`，`0` 禁用）：等待响应头或连续收不到响应体字节时触发，数据和心跳会续期；空闲超时仍可触发搜索回退。非流式请求保留 HTTP 客户端自身的超时。原生搜索明确不受支持的结果在当前客户端内按模型缓存 30 分钟，Magpie Responses 同样遵循该缓存；其他协议保留的 Magpie Messages 代搜入口不受该缓存影响。缺少可用搜索能力且两个搜索 Key 均为空时禁用 `web_search`；限流、网络故障和单次无结果不缓存为不支持。非 Magpie 的 Chat Completions 仍使用搜索 API，`web_fetch` 不受影响。
 
 Responses 默认请求最多 3 次内置工具调用和 4096 个输出 token。若 Codex 或兼容网关明确以 HTTP 400/422 拒绝 `max_tool_calls` / `max_output_tokens`，只移除被拒绝的参数并重试，每个参数最多重试一次，合计最多 3 次请求；兼容结果按当前客户端和模型缓存 30 分钟。这类参数拒绝不会禁用搜索能力；被省略的限制改用服务端默认值。Anthropic 每次请求最多搜索 3 次，`pause_turn` 最多续行 2 次，合计最多 3 次请求。结果必须包含实际搜索记录和有效来源 URL，普通模型回答不会被当作搜索结果。模型侧搜索请求返回的 token 用量计入当前对话统计。
 
