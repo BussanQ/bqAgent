@@ -21,13 +21,14 @@ type TurnResult struct {
 
 type runStateKey struct{}
 type runState struct {
-	id          string
-	sink        turn.Sink
-	seq         uint64
-	items       int
-	finalItem   string
-	outcome     turn.Outcome
-	scopeLocked bool
+	id             string
+	sink           turn.Sink
+	seq            uint64
+	items          int
+	finalItem      string
+	reviewFailures int
+	outcome        turn.Outcome
+	scopeLocked    bool
 
 	// ledger holds this turn's real tool executions for completion evidence.
 	ledger      execLedger
@@ -57,6 +58,7 @@ func (s *runState) acceptUserInput(text string) {
 	}
 	s.mu.Lock()
 	s.latestUser = text
+	s.reviewFailures = 0
 	s.taskUpdated = false
 	s.declaration = nil
 	s.mu.Unlock()

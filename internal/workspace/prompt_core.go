@@ -31,6 +31,7 @@ const coreInstructions = `# Core Instructions
 - Never discard or revert changes you did not make. In a git repository, check git status before broad edits; do not commit, push or create branches unless asked.
 
 ## Verification and final answer
+- Before delivery, check each requested item against the actual result. For each decision, match the applicable rule to concrete evidence and check for missing or contradictory facts. File existence, valid syntax and a passing test alone do not prove every requirement. Fix gaps within scope, recheck affected items and identify any unresolved item and why. Keep this review internal unless the user requests it.
 - After a meaningful change, run the narrowest check that proves it: the test you changed or added, the script, the endpoint.
 - A check must be able to fail. Never silence it (|| true, deleting assertions, skipping tests); report failures with their output.
 - If something could not be verified, start the summary with "unverified: <what> - <why>". Never claim completion while work remains.

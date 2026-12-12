@@ -29,8 +29,8 @@ var (
 	fileExtension     = regexp.MustCompile(`^\.[A-Za-z0-9]+$`)
 )
 
-func requestedOutputPaths(text string) []string {
-	var paths []string
+func requestLines(text string) []string {
+	var lines []string
 	var fence string
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
@@ -42,9 +42,17 @@ func requestedOutputPaths(text string) []string {
 			}
 			continue
 		}
-		if fence != "" || strings.HasPrefix(line, ">") {
+		if fence != "" || line == "" || strings.HasPrefix(line, ">") {
 			continue
 		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+func requestedOutputPaths(text string) []string {
+	var paths []string
+	for _, line := range requestLines(text) {
 		for _, clause := range outputClause.Split(strings.TrimLeft(line, "- *\t"), -1) {
 			clause = strings.TrimSpace(clause)
 			verb := outputVerb.FindStringSubmatchIndex(clause)

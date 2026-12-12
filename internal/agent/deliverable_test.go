@@ -60,7 +60,8 @@ func TestTurnChecksRequestedMusicXMLBeforeCompletion(t *testing.T) {
 		{Content: "Done: notes.csv."},
 		call("empty", ""), {Content: "Done."},
 		call("malformed", "<score-partwise>"), {Content: "Done."},
-		call("valid", "<?xml version=\"1.0\"?><score-partwise/>"), {Content: "Done: score.musicxml."},
+		call("valid", `<score-partwise><part id="P1"><measure number="1"><note><rest/></note></measure></part></score-partwise>`), {Content: "Done: score.musicxml."},
+		{Content: `{"checks":[{"id":1,"pass":true,"basis":"The saved score includes the transcribed rest.","evidence":"<note><rest/></note>"}]}`},
 	}}
 	app := NewWithOptions(client, "test", Options{WorkspaceRoot: workspace, Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
 		"write_file": func(_ context.Context, args map[string]any) (string, error) {
@@ -68,7 +69,7 @@ func TestTurnChecksRequestedMusicXMLBeforeCompletion(t *testing.T) {
 		},
 	}})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": fmt.Sprintf("Save the transcription to `%s`.", path)}}, 10)
-	if err != nil || result.Outcome.Status != turn.Completed || result.Reply != "Done: score.musicxml." || len(client.messages) != 7 {
+	if err != nil || result.Outcome.Status != turn.Completed || result.Reply != "Done: score.musicxml." || len(client.messages) != 8 {
 		t.Fatalf("outcome=%+v reply=%q requests=%d err=%v", result.Outcome, result.Reply, len(client.messages), err)
 	}
 	for i, want := range map[int]string{1: "交付文件检查未通过", 3: "file is empty", 5: "invalid XML"} {
