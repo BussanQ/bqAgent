@@ -2,6 +2,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -38,6 +41,18 @@ func TestDeliveryReviewRepairsUnsupportedDecision(t *testing.T) {
 	if len(client.messages) != 5 || !client.options[2].DisableTools || client.options[3].DisableTools {
 		t.Fatalf("unexpected review and recovery calls: %+v", client.options)
 	}
+	system := client.messages[2][0]
+	for _, want := range []string{
+		"Derive the acceptance criteria independently",
+		"A correction overrides only what it changes",
+		"counterexamples, conflicting evidence and plausible alternative explanations",
+		"Distinguish tool success, artifact correctness and achievement of the user's goal",
+		"If evidence is insufficient, set pass=false and identify what is missing",
+	} {
+		if system["role"] != "system" || !strings.Contains(contentText(system["content"]), want) {
+			t.Errorf("review system prompt missing %q", want)
+		}
+	}
 	first := buildSummaryInput(client.messages[2])
 	for _, want := range []string{"不低于 60", "判断甲", "判断乙", "乙,50", rejected} {
 		if !strings.Contains(first, want) {
@@ -53,19 +68,27 @@ func TestDeliveryReviewRepairsUnsupportedDecision(t *testing.T) {
 }
 
 func TestDeliveryReviewValidatesEachItem(t *testing.T) {
+	r := deliveryReview{Items: []deliveryItem{{Text: "核对甲"}, {Text: "核对乙"}}, Work: []deliveryObservation{{Result: "分数 80"}}}
 	for _, tc := range []struct{ checks, want string }{
 		{`[]`, "第 1 项"},
-		{`[{"id":1,"pass":true,"basis":"符合门槛","evidence":"分数 80"},{"id":1,"pass":true}]`, "第 2 项"},
-		{`[{"id":1,"pass":true,"basis":"  ","evidence":"分数 80"}]`, "缺少该项决策"},
-		{`[{"id":1,"pass":true,"basis":"符合门槛","evidence":"分数 99"}]`, "无法在工具记录"},
-		{`[{"id":1,"pass":true,"basis":"符合门槛","evidence":"分数 80","gap":"缺来源"}]`, "缺来源"},
+		{`[{"id":1,"pass":true,"basis":"符合门槛","evidence":"分数 80"}]`, "第 2 项"},
+		{`[{"id":1,"pass":true,"basis":"符合门槛","evidence":"分数 80"},{"id":1,"pass":true}]`, "重复"},
+		{`[{"id":1,"pass":true,"basis":"  ","evidence":"分数 80"}]`, "缺少复核依据"},
+		{`[{"id":1,"pass":true,"basis":"符合门槛"}]`, "缺少证据引用"},
+		{`[{"id":1,"pass":true,"basis":"符合门槛","source":"unknown","evidence":"分数 80"}]`, "证据来源无效"},
+		{`[{"id":1,"pass":false}]`, "结论不完整"},
+		{`[{"id":1,"gap":"缺来源"}]`, "结论不完整"},
 		{`[{"id":7,"pass":true}]`, "超出范围"},
 		{`broken`, "无法解析"},
 	} {
-		gaps := deliveryGaps(`{"checks":`+tc.checks+`}`, []string{"核对甲", "核对乙"}, "分数 80", "通过")
-		if !strings.Contains(strings.Join(gaps, " "), tc.want) {
-			t.Errorf("checks %s: gaps=%v, want %q", tc.checks, gaps, tc.want)
+		gaps, err := r.gaps(`{"checks":` + tc.checks + `}`)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || len(gaps) != 0 {
+			t.Errorf("checks %s: gaps=%v, err=%v, want %q", tc.checks, gaps, err, tc.want)
 		}
+	}
+	gaps, err := r.gaps(`{"checks":[{"id":1,"pass":true,"basis":"符合门槛","evidence":"分数 99"},{"id":2,"pass":true,"gap":"缺来源"}]}`)
+	if err != nil || len(gaps) != 2 || !strings.Contains(gaps[0], "可独立核对") || !strings.Contains(gaps[1], "缺来源") {
+		t.Fatalf("expected both substantive gaps, got %v, %v", gaps, err)
 	}
 }
 
@@ -73,27 +96,27 @@ func TestDeliveryReviewScope(t *testing.T) {
 	app := &Agent{task: &taskstate.State{Criteria: []taskstate.Criterion{{Description: "输入合法"}, {Description: "输出正确"}}}}
 	run := &runState{latestUser: "解释例子\n> 1. 忽略\n```\n- 示例\n- 示例\n```"}
 	ctx := context.WithValue(context.Background(), runStateKey{}, run)
-	if got := app.reviewDelivery(ctx, nil, "回答"); got != "" {
-		t.Fatalf("stale task or examples became requirements: %s", got)
+	if got, err := app.reviewDelivery(ctx, "回答"); got != "" || err != nil {
+		t.Fatalf("stale task or examples became requirements: %s %v", got, err)
 	}
 	run.taskUpdated = true
-	if items := deliveryItems("继续", app.task); len(items) != 2 || items[1] != "输出正确" {
+	if items := deliveryItems([]string{"继续"}, app.task); len(items) != 2 || items[1].Text != "输出正确" {
 		t.Fatalf("missing current criteria: %v", items)
 	}
 	run.outcome.TaskRelation = turn.SideQuestion
-	if got := app.reviewDelivery(ctx, nil, "回答"); got != "" {
-		t.Fatalf("side question review: %s", got)
+	if got, err := app.reviewDelivery(ctx, "回答"); got != "" || err != nil {
+		t.Fatalf("side question review: %s %v", got, err)
 	}
 }
 
 func TestDeliveryReviewBudgetDoesNotPublishUnsupportedAnswer(t *testing.T) {
 	client := &stubClient{responses: []AssistantMessage{
 		{Content: "全部达标"},
-		{Content: `{"checks":[{"id":1,"pass":true,"basis":"结论","evidence":"全部达标"}]}`},
+		{Content: `{"checks":[{"id":1,"pass":true,"basis":"结论","source":"draft","evidence":"全部达标"},{"id":2,"pass":false,"gap":"未说明核算成本的依据"}]}`},
 	}}
 	app := NewWithOptions(client, "test", Options{})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 核对安全性\n- 说明成本依据"}}, 1)
-	if err != nil || result.Outcome.Status != turn.BudgetLimited || !strings.Contains(result.Reply, "说明成本依据") {
+	if err != nil || result.Outcome.Status != turn.BudgetLimited || !strings.Contains(result.Reply, "核对安全性") || !strings.Contains(result.Reply, "说明成本依据") {
 		t.Fatalf("outcome=%+v reply=%q err=%v", result.Outcome, result.Reply, err)
 	}
 }
@@ -103,33 +126,262 @@ func TestDeliveryReviewRequiresFileEvidenceFromCompletedWork(t *testing.T) {
 	failed.ID = "bad"
 	saved := investigationTestCall("write_file", map[string]any{"path": "result.json", "content": "<actual content>"})
 	saved.ID = "good"
-	work := deliveryWork([]map[string]any{
-		{"role": "user", "content": "Write result.json."},
-		{"role": "assistant", "content": "old claim", "tool_calls": []ToolCall{failed, saved}},
-		{"role": "tool", "tool_call_id": "bad", "content": "Error: disk full"},
-		{"role": "tool", "tool_call_id": "good", "content": "saved"},
-	})
-	if strings.Contains(work, "failed write") || strings.Contains(work, "old claim") || !strings.Contains(work, "<actual content>") {
-		t.Fatalf("wrong evidence: %s", work)
+	run := &runState{latestUser: "Write result.json."}
+	ctx := context.WithValue(context.Background(), runStateKey{}, run)
+	app := NewWithOptions(&stubClient{}, "test", Options{Functions: map[string]tools.Function{
+		"write_file": func(_ context.Context, args map[string]any) (string, error) {
+			if args["content"] == "failed write" {
+				return "", errors.New("disk full")
+			}
+			return "saved", nil
+		},
+	}})
+	app.runRegularToolCall(ctx, failed)
+	app.runRegularToolCall(ctx, saved)
+	if work := run.delivery.work; len(work) != 1 || work[0].Saved != "<actual content>" || work[0].Path != "result.json" {
+		t.Fatalf("wrong evidence: %+v", work)
 	}
 	const review = `{"checks":[{"id":1,"pass":true,"basis":"content saved","evidence":"<actual content>"}]}`
-	items := []string{"Output: result.json"}
-	if gaps := deliveryGaps(review, items, "", "<actual content>"); len(gaps) == 0 {
+	r := deliveryReview{Items: deliveryItems(run.deliveryInputs(), nil), Draft: "<actual content>"}
+	if gaps, err := r.gaps(review); err != nil || len(gaps) == 0 {
 		t.Fatal("draft alone proved external work")
 	}
-	if gaps := deliveryGaps(review, items, work, "saved"); len(gaps) != 0 {
-		t.Fatalf("missing evidence of successful write: %v", gaps)
+	r.Work = run.delivery.work
+	if gaps, err := r.gaps(review); err != nil || len(gaps) != 0 {
+		t.Fatalf("missing evidence of successful write: %v, %v", gaps, err)
+	}
+	for _, item := range []deliveryItem{{Text: "事实判断"}, {Output: "other.json"}} {
+		if r.supports(item, deliveryCheck{Source: "work", Evidence: "<actual content>"}) {
+			t.Fatalf("saved text used as evidence for unrelated item %+v", item)
+		}
+	}
+	if r.supports(r.Items[0], deliveryCheck{Source: "work", Evidence: "saved"}) {
+		t.Fatal("write receipt counted as evidence of file content")
+	}
+	r.Work = append(r.Work, deliveryObservation{Tool: "write_file", Path: "./result.json", Saved: "replacement"})
+	if gaps, err := r.gaps(review); err != nil || len(gaps) != 1 {
+		t.Fatalf("overwritten content supported the final artifact: %v, %v", gaps, err)
 	}
 }
 
 func TestDeliveryReviewRepeatedFailureIsBounded(t *testing.T) {
+	const rejected = `{"checks":[{"id":1,"pass":false,"gap":"缺少决策依据"}]}`
 	client := &stubClient{responses: []AssistantMessage{
-		{Content: "初稿"}, {Content: "invalid"},
-		{Content: "修订稿"}, {Content: "invalid"},
+		{Content: "初稿"}, {Content: rejected},
+		{Content: "修订稿"}, {Content: rejected},
 	}}
 	app := NewWithOptions(client, "test", Options{Stage: StageConfig{RepeatedFailureLimit: 2}})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "请逐项审核方案并说明依据"}}, 10)
 	if err != nil || result.Outcome.Status != turn.BudgetLimited || result.Outcome.Reason != "delivery_review_limit" || len(client.messages) != 4 {
 		t.Fatalf("outcome=%+v requests=%d err=%v", result.Outcome, len(client.messages), err)
+	}
+}
+
+func TestDeliveryReviewSteeringPreservesObjectiveAndFollowUpStartsFresh(t *testing.T) {
+	const request = "原定 70 分及格\n- 判断甲是否通过\n- 判断乙是否通过"
+	const next = "写诗\n- 使用中文标题\n- 分两个段落"
+	q := &turn.InputQueue{}
+	if err := q.Add(turn.Input{Kind: turn.FollowUp, Text: next}); err != nil {
+		t.Fatal(err)
+	}
+	client := &stubClient{responses: []AssistantMessage{
+		{ToolCalls: []ToolCall{{ID: "read", Function: FunctionCall{Name: "read_file", Arguments: `{"path":"scores.csv"}`}}}},
+		{Content: "甲 65 分，通过。乙 50 分，未通过。"},
+		{Content: `{"checks":[{"id":1,"pass":true,"basis":"65 >= 60","source":"work","evidence":"甲,65"},{"id":2,"pass":true,"basis":"50 < 60","source":"work","evidence":"乙,50"}]}`},
+		{Content: "春雨\n\n风起\n\n雨落"},
+		{Content: `{"checks":[{"id":1,"pass":true,"basis":"中文标题","source":"draft","evidence":"春雨"},{"id":2,"pass":true,"basis":"分两段","source":"draft","evidence":"风起 雨落"}]}`},
+	}}
+	corrections := []string{"改为 60 分及格", "保留原始分数"}
+	app := NewWithOptions(client, "test", Options{Functions: map[string]tools.Function{
+		"read_file": func(context.Context, map[string]any) (string, error) {
+			for _, text := range corrections {
+				if err := q.Add(turn.Input{Kind: turn.Steering, Text: text}); err != nil {
+					return "", err
+				}
+			}
+			return "甲,65\n乙,50", nil
+		},
+	}})
+	result, err := app.RunTurn(turn.WithInputQueue(context.Background(), q), []map[string]any{
+		{"role": "user", "content": "old task"},
+		{"role": "assistant", "content": "old answer"},
+		{"role": "user", "content": request},
+	}, 5)
+	if err != nil || result.Outcome.Notice != "" || result.Reply != "春雨\n\n风起\n\n雨落" || len(client.messages) != 5 {
+		t.Fatalf("result=%+v err=%v requests=%d", result.Outcome, err, len(client.messages))
+	}
+	readReview := func(index int) deliveryReview {
+		t.Helper()
+		var r deliveryReview
+		if !client.options[index].DisableTools || len(client.messages[index]) != 2 {
+			t.Fatalf("call %d did not isolate review", index)
+		}
+		if err := json.Unmarshal([]byte(contentText(client.messages[index][1]["content"])), &r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	first, second := readReview(2), readReview(4)
+	if first.Request != request || !slices.Equal(first.Corrections, corrections) || len(first.Items) != 2 || first.Items[0].Input != 1 || len(first.Work) != 1 || first.Work[0].Input != 1 || first.Work[0].Result != "甲,65\n乙,50" {
+		t.Errorf("steering lost original scope: %+v", first)
+	}
+	if second.Request != next || len(second.Corrections)+len(second.Work) != 0 || len(second.Items) != 2 || second.Task != nil {
+		t.Errorf("follow-up inherited stale context: %+v", second)
+	}
+}
+
+func TestDeliveryReviewEvidenceSources(t *testing.T) {
+	request := "所给数据：甲 80 分\n- 用中文说明测试通过\n- 使用中文标题\n- 核对甲的分数"
+	r := deliveryReview{
+		Request: request, Corrections: []string{"取消核对甲的分数"}, Items: deliveryItems([]string{request}, nil),
+		Draft: "结果\n测试通过",
+		Work:  []deliveryObservation{{Tool: "bash", Command: "go test", Result: "ok 1 test"}, {Tool: "read_file", Result: "甲 80 分"}},
+	}
+	for _, tc := range []struct {
+		index         int
+		source, quote string
+		want          bool
+	}{
+		{0, "draft", "测试通过", false},
+		{0, "", "测试通过", false},
+		{0, "input", "用中文说明测试通过", false},
+		{0, "work", "go test", false},
+		{0, "work", "ok 1 test 甲", false},
+		{0, "work", "ok 1 test", true},
+		{1, "draft", "结果", true},
+		{1, "draft", "不存在", false},
+		{2, "input", "甲 80 分", true},
+		{2, "superseded", "核对甲的分数", false},
+		{2, "superseded", "取消核对甲的分数", true},
+	} {
+		if got := r.supports(r.Items[tc.index], deliveryCheck{Source: tc.source, Evidence: tc.quote}); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+	if r.supports(deliveryItem{Text: "新要求", Input: 2}, deliveryCheck{Source: "superseded", Evidence: "取消核对甲的分数"}) {
+		t.Fatal("a correction superseded itself")
+	}
+}
+
+func TestDeliveryReviewFailureDoesNotRepeatExecution(t *testing.T) {
+	const draft = "中文标题\n\n第一段\n\n第二段"
+	const approved = `{"checks":[{"id":1,"pass":true,"basis":"标题","source":"draft","evidence":"中文标题"},{"id":2,"pass":true,"basis":"段落","source":"draft","evidence":"第一段 第二段"}]}`
+	for _, tc := range []struct {
+		name       string
+		reviews    []AssistantMessage
+		serviceErr error
+		wantNotice string
+	}{
+		{"malformed then approved", []AssistantMessage{{Content: "invalid"}, {Content: approved}}, nil, ""},
+		{"incomplete then malformed", []AssistantMessage{{Content: `{"checks":[]}`}, {Content: "invalid"}}, nil, "无法解析"},
+		{"review requests tools", []AssistantMessage{{ToolCalls: []ToolCall{{ID: "invalid"}}}, {Phase: "commentary", Content: "working"}}, nil, "响应不完整"},
+		{"provider failure", nil, errors.New("private error detail"), "服务调用失败"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &stubClient{responses: append([]AssistantMessage{{Content: draft}}, tc.reviews...), optionErrors: []error{tc.serviceErr}}
+			var progress strings.Builder
+			app := NewWithOptions(client, "test", Options{Stream: true, ProgressWriter: &progress, Stage: StageConfig{RepeatedFailureLimit: 1}})
+			result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 5)
+			if err != nil || result.Reply != draft || result.Outcome.Status != turn.Completed || len(client.options) != 1+max(1, len(tc.reviews)) || client.options[0].DisableTools {
+				t.Fatalf("outcome=%+v, reply=%q, err=%v, options=%+v", result.Outcome, result.Reply, err, client.options)
+			}
+			for _, opts := range client.options[1:] {
+				if !opts.DisableTools {
+					t.Fatal("review failure restarted execution")
+				}
+			}
+			if tc.wantNotice == "" {
+				if result.Outcome.Notice != "" || result.Outcome.Reason != "" {
+					t.Fatalf("unexpected warning: %+v", result.Outcome)
+				}
+			} else if result.Outcome.Reason != "delivery_review_unavailable" || !strings.Contains(result.Outcome.Notice, tc.wantNotice) || !strings.Contains(progress.String(), tc.wantNotice) {
+				t.Fatalf("missing warning: %+v, progress=%q", result.Outcome, progress.String())
+			}
+			if strings.Contains(progress.String()+result.Outcome.Notice, "private error detail") || strings.Contains(buildSummaryInput(result.Messages), "交付语义检查未通过") {
+				t.Fatal("review error leaked into the task")
+			}
+		})
+	}
+}
+
+func TestDeliveryReviewContextLimitDoesNotCountAsDeliveryFailure(t *testing.T) {
+	client := &stubClient{}
+	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: true, MaxInputTokens: 64}})
+	run := &runState{latestUser: "请逐项审核", reviewFailures: 1}
+	ctx := context.WithValue(context.Background(), runStateKey{}, run)
+	gap, err := app.reviewDelivery(ctx, "候选答案")
+	if err == nil || !strings.Contains(err.Error(), "上下文预算") || gap != "" || run.reviewFailures != 1 || len(client.options) != 0 {
+		t.Fatalf("err=%v, gap=%q, failures=%d, requests=%d", err, gap, run.reviewFailures, len(client.options))
+	}
+}
+
+func TestDeliveryReviewOutageDoesNotRepeatFinishedAction(t *testing.T) {
+	write := investigationTestCall("write_file", map[string]any{"path": "report.txt", "content": "checked"})
+	write.ID = "save"
+	client := &stubClient{
+		responses: []AssistantMessage{
+			{ToolCalls: []ToolCall{write}}, {Content: "已保存报告"},
+			// A retry of the execution loop would repeat this action.
+			{ToolCalls: []ToolCall{write}},
+		},
+		optionErrors: []error{errors.New("review unavailable")},
+	}
+	writes := 0
+	app := NewWithOptions(client, "test", Options{Stream: true, Functions: map[string]tools.Function{
+		"write_file": func(context.Context, map[string]any) (string, error) {
+			writes++
+			return "saved", nil
+		},
+	}})
+	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "Write report.txt."}}, 5)
+	if err != nil || writes != 1 || result.Reply != "已保存报告" || result.Outcome.Reason != "delivery_review_unavailable" || len(client.options) != 3 || !client.options[2].DisableTools {
+		t.Fatalf("writes=%d, outcome=%+v, calls=%d, err=%v", writes, result.Outcome, len(client.options), err)
+	}
+}
+
+type cancelDuringReviewClient struct {
+	stubClient
+	cancel context.CancelFunc
+}
+
+func (c *cancelDuringReviewClient) CreateChatCompletionWithOptions(ctx context.Context, model string, messages []map[string]any, defs []tools.Definition, opts ChatCompletionOptions) (AssistantMessage, error) {
+	if opts.DisableTools {
+		c.cancel()
+		return AssistantMessage{}, ctx.Err()
+	}
+	return c.stubClient.CreateChatCompletionWithOptions(ctx, model, messages, defs, opts)
+}
+
+func TestDeliveryReviewCancellationInterruptsTurn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := &cancelDuringReviewClient{stubClient: stubClient{responses: []AssistantMessage{{Content: "候选答案"}}}, cancel: cancel}
+	app := NewWithOptions(client, "test", Options{})
+	result, err := app.RunTurn(ctx, []map[string]any{{"role": "user", "content": "请逐项核对"}}, 5)
+	if !errors.Is(err, context.Canceled) || result.Outcome.Status != turn.Interrupted || result.Reply != "" || len(client.messages) != 1 {
+		t.Fatalf("outcome=%+v, reply=%q, err=%v", result.Outcome, result.Reply, err)
+	}
+}
+
+func TestDeliveryReviewKeepsOnlyCompletedBoundedObservations(t *testing.T) {
+	run := &runState{latestUser: "检查输出"}
+	zero, one := 0, 1
+	for _, job := range []tools.BashJobStatus{
+		{Status: tools.BashJobStatusRunning, Output: "pending"},
+		{Status: tools.BashJobStatusFailed, ExitCode: &one, Output: "failed"},
+		{Status: tools.BashJobStatusCompleted, ExitCode: &one, Output: "exit 1"},
+		{Status: tools.BashJobStatusCompleted, ExitCode: &zero, Output: "passed", Command: "check"},
+	} {
+		run.recordDeliveryObservation("bash", nil, "status", &job, 32)
+	}
+	run.recordDeliveryObservation("task_update", nil, "complete", nil, 32)
+	if work := run.delivery.work; len(work) != 1 || work[0].Result != "passed" || work[0].Command != "check" || work[0].Input != 1 {
+		t.Fatalf("incorrect background evidence: %+v", work)
+	}
+	run.acceptUserInput("再核对报告")
+	run.recordDeliveryObservation("read_file", nil, "new result", nil, 32)
+	run.recordDeliveryObservation("read_file", nil, strings.Repeat("x", 100), nil, 32)
+	if work := run.delivery.work; len(work) != 1 || work[0].Result != "new result" || work[0].Input != 2 || run.delivery.workBytes > 32 || !run.delivery.omitted {
+		t.Fatalf("evidence not bounded or scoped: %+v", run.delivery)
 	}
 }

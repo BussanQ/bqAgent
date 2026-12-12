@@ -36,6 +36,7 @@ type runState struct {
 
 	mu              sync.Mutex
 	latestUser      string
+	delivery        deliveryScope
 	explicitScope   bool
 	inputClock      uint64 // ledger time of the latest user input
 	taskUpdated     bool
@@ -49,14 +50,17 @@ type runState struct {
 	declaration   *outcomeDeclaration // current request only; never restored from task history
 }
 
-// acceptUserInput must be called for every user message that joins the turn
-// (the initial request and any steering/follow-up). It grounds goal-change
-// quotes in the latest user message and invalidates older verification evidence.
+// Steering extends the objective. Only the latest message can authorize
+// a scope change, and existing verification still needs reassessment.
 func (s *runState) acceptUserInput(text string) {
 	if s == nil || strings.TrimSpace(text) == "" {
 		return
 	}
 	s.mu.Lock()
+	if s.latestUser != "" {
+		s.delivery.previous = append(s.delivery.previous, s.latestUser)
+	}
+	s.delivery.hasTask = s.delivery.hasTask || s.taskUpdated
 	s.latestUser = text
 	s.reviewFailures = 0
 	s.taskUpdated = false

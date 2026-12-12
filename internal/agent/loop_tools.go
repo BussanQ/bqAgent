@@ -333,6 +333,9 @@ func (a *Agent) runRegularToolCallInner(ctx context.Context, toolCall ToolCall) 
 		if run != nil {
 			succeeded := toolErr == nil && !strings.HasPrefix(strings.TrimSpace(toolResult), "Error:")
 			run.observeBashResult(entry, bashStatus, succeeded)
+			if succeeded {
+				run.recordDeliveryObservation(toolCall.Function.Name, arguments, toolResult, bashStatus, 4*a.contextConfig.MaxInputTokens)
+			}
 		}
 	}
 	duration := time.Since(toolStartedAt)

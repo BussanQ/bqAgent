@@ -88,3 +88,46 @@ func TestTurnDoesNotCompleteWithMissingDeliverableAtBudgetLimit(t *testing.T) {
 		t.Fatalf("outcome=%+v reply=%q err=%v", result.Outcome, result.Reply, err)
 	}
 }
+
+func TestRequestedOutputsFollowSteering(t *testing.T) {
+	for _, tc := range []struct {
+		inputs []string
+		want   []string
+	}{
+		{[]string{"Write report.json.", "使用中文标题", "保留所有字段"}, []string{"report.json"}},
+		{[]string{"生成 a.json", "生成 b.json", "生成 a.json"}, []string{"a.json", "b.json"}},
+		{[]string{"生成 a.json", "改为输出 b.json"}, []string{"b.json"}},
+		{[]string{"生成 a.json", "输出文件改成 b.json"}, []string{"b.json"}},
+		{[]string{"生成 a.json", "将输入文件改为 source.csv"}, []string{"a.json"}},
+		{[]string{"生成 a.json", "将 source.csv 改成 input.csv"}, []string{"a.json"}},
+		{[]string{"Write a.json", "Change the output to output.json"}, []string{"output.json"}},
+		{[]string{"生成 a.json。生成 b.json", "将 a.json 改为 c.json"}, []string{"b.json", "c.json"}},
+		{[]string{"生成 a.json。生成 b.json", "不要生成 a.json"}, []string{"b.json"}},
+		{[]string{"生成 a.json", "不用写文件"}, nil},
+		{[]string{"Write a.json", "Save to b.json instead"}, []string{"b.json"}},
+		{[]string{"Write a.json", "> 不要生成 a.json\n~~~\n改为输出 b.json\n~~~"}, []string{"a.json"}},
+	} {
+		var got []string
+		for _, item := range deliveryOutputs(tc.inputs) {
+			got = append(got, item.Output)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%v: got %v, want %v", tc.inputs, got, tc.want)
+		}
+	}
+	app := &Agent{workspaceRoot: t.TempDir()}
+	run := &runState{latestUser: "生成 a.json"}
+	ctx := context.WithValue(context.Background(), runStateKey{}, run)
+	run.acceptUserInput("改成中文标题")
+	if err := app.checkRequestedOutputFiles(ctx); err == nil || !strings.Contains(err.Error(), "a.json") {
+		t.Fatalf("steering discarded original output check: %v", err)
+	}
+	run.acceptUserInput("把 a.json 改为 b.json")
+	if err := app.checkRequestedOutputFiles(ctx); err == nil || !strings.Contains(err.Error(), "b.json") {
+		t.Fatalf("renamed output check: %v", err)
+	}
+	run.acceptUserInput("不要生成 b.json")
+	if err := app.checkRequestedOutputFiles(ctx); err != nil {
+		t.Fatalf("cancelled file still required: %v", err)
+	}
+}

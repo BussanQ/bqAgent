@@ -551,17 +551,22 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			}
 			finalContent := message.FinalContent()
 			if message.Content != nil && strings.TrimSpace(finalContent) != "" {
+				var reviewErr error
 				if state.canAcceptFollowUp() {
 					var text string
 					if outputErr := a.checkRequestedOutputFiles(explorationCtx); outputErr != nil {
 						text = "交付文件检查未通过，任务尚未完成：" + outputErr.Error()
 					} else {
-						text = a.reviewDelivery(explorationCtx, updatedMessages, finalContent)
+						text, reviewErr = a.reviewDelivery(explorationCtx, finalContent)
+					}
+					if err := ctx.Err(); err != nil {
+						return "", updatedMessages, err
+					}
+					if explorationCtx.Err() != nil {
+						state.emit(itemID, "message.completed", "commentary", finalContent)
+						return a.finishStageCheckpoint(ctx, updatedMessages, a.stageBoundaryReason(iteration+1, explorationCtx), actualIterations)
 					}
 					if text != "" {
-						if err := ctx.Err(); err != nil {
-							return "", updatedMessages, err
-						}
 						state.emit(itemID, "message.completed", "commentary", finalContent)
 						updatedMessages, err = a.appendContinuation(updatedMessages, text)
 						messages = updatedMessages
@@ -597,6 +602,13 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 				}
 				if state != nil {
 					state.finalItem = itemID
+					if reviewErr != nil {
+						// The reviewer failed, not the user's task. Keep the
+						// original reply and flag the missing verification.
+						state.outcome.Reason = "delivery_review_unavailable"
+						state.outcome.Notice = "自动交付复核未完成（" + reviewErr.Error() + "），结果未经复核。"
+						a.writeProgress(state.outcome.Notice)
+					}
 				}
 				return finalContent, updatedMessages, nil
 			}
