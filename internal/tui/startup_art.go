@@ -38,27 +38,42 @@ func (model Model) startupBanner(rows []string, available int) []string {
 	if model.sequence != 0 || model.sessionID != "" || model.active != nil || len(model.tools.items) > 0 || model.stream != "" || model.reply != "" {
 		return rows
 	}
-	if available < 4 || len(model.startup) != 2 || len(rows) < 2 || len(rows) > 4 || rows[0] != model.startup[0] {
+	if len(model.startup) != 2 || len(rows) < 2 || len(rows) > 4 || rows[0] != model.startup[0] {
 		return rows
 	}
-	first, second := model.startupNotice()
-	if ansi.Strip(strings.Join(rows[1:], "")) != first+second {
+	notice := ansi.Strip(model.startup[1])
+	if ansi.Strip(strings.Join(rows[1:], "")) != notice {
 		return rows
+	}
+	// Keep the mode's capabilities visible even when the full notice won't fit.
+	noticeFor := func(width int) string {
+		if ansi.StringWidth(notice) <= width {
+			return notice
+		}
+		first, _, _ := strings.Cut(notice, "，")
+		return ansi.Truncate(first+"。", width, "…")
+	}
+	width := model.contentWidth()
+	plain := []string{rows[0], model.styles.dim.Render(noticeFor(width))}
+	if available < 4 {
+		return plain
 	}
 	key := model.styles.accent.Render
 	dim := model.startupStyle("#A6AAB8", "#5C6070").Render
 	hints := key("/") + dim(" 命令   ") + key("@") + dim(" 文件   ") + key("Esc") + dim(" 中断")
-	text := []string{rows[0], dim(first), dim(second), hints}
 	robot := model.startupRobot()
+	space := width - ansi.StringWidth(robot[0])
 	gap := "  "
-	if ansi.StringWidth(robot[0])+len(gap)+ansi.StringWidth(text[0]) > model.contentWidth() {
+	required := max(ansi.StringWidth(rows[0]), ansi.StringWidth(hints))
+	if required > space-1 {
+		return plain
+	}
+	if required == space-1 || ansi.StringWidth(notice) == space-1 {
 		gap = " "
 	}
+	text := []string{rows[0], dim(noticeFor(space - len(gap))), hints, ""}
 	for i, pixels := range robot {
-		text[i] = pixels + gap + text[i]
-		if ansi.StringWidth(text[i]) > model.contentWidth() {
-			return rows
-		}
+		text[i] = strings.TrimRight(pixels+gap+text[i], " ")
 	}
 	return text
 }
