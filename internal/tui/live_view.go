@@ -182,6 +182,7 @@ func (model Model) liveLayout() (lines []string, toolRow int) {
 	body := model.liveLines()
 	padding := model.frameLimit() - len(body)
 	retained := model.transcript[max(0, len(model.transcript)-padding):]
+	retained = model.startupBanner(retained, padding)
 	toolHeight, _, auxiliaryHeight := model.liveBudgets()
 	toolRow = -1
 	if !model.tools.committed && toolHeight > 0 {
@@ -191,11 +192,7 @@ func (model Model) liveLayout() (lines []string, toolRow int) {
 	lines = make([]string, len(retained), model.frameLimit())
 	copy(lines, retained)
 	lines = append(lines, body[:contentEnd]...)
-	gapStart := len(lines)
 	lines = append(lines, make([]string, padding-len(retained))...)
-	if model.sequence == 0 && model.sessionID == "" && model.active == nil && len(retained) > 0 && len(model.tools.items) == 0 && model.stream == "" && model.reply == "" {
-		model.drawStartupArt(lines[gapStart:])
-	}
 	lines = append(lines, body[contentEnd:]...)
 	return
 }

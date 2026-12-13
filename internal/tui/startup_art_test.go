@@ -1,84 +1,68 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
-func TestStartupRobotKeepsCompactProportions(t *testing.T) {
-	for _, size := range []struct {
-		width, height         int
-		wantWidth, wantHeight int
+func TestStartupRobotRespectsNoColor(t *testing.T) {
+	var dark string
+	for _, tc := range []struct {
+		light, noColor bool
 	}{
-		{34, 18, 32, 16},
-		{70, 17, 0, 0},
-		{70, 18, 32, 16},
-		{98, 53, 37, 20},
-		{158, 73, 44, 20},
-		{238, 93, 44, 20},
+		{false, false},
+		{true, false},
+		{false, true},
 	} {
-		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
-			art := startupRobot(size.width, size.height)
-			if len(art) != size.wantHeight {
-				t.Fatalf("robot height = %d, want %d", len(art), size.wantHeight)
+		model := NewModel(&fakeBackend{}, Config{Workspace: t.TempDir(), AgentDir: t.TempDir(), NoColor: tc.noColor})
+		model.lightBackground = tc.light
+		art := model.startupRobot()
+		for _, row := range art {
+			if ansi.StringWidth(row) != 11 {
+				t.Fatalf("unexpected pixel width in %q", row)
 			}
-			for _, row := range art {
-				if len(row) != size.wantWidth {
-					t.Fatalf("robot width = %d, want %d", len(row), size.wantWidth)
-				}
-				for _, char := range row {
-					if char < ' ' || char > '~' {
-						t.Fatalf("non-ASCII character in mascot: %q", char)
-					}
-				}
-				if len(row) > size.width-2 {
-					t.Fatal("robot exceeds available width")
-				}
-			}
-			if len(art) > 0 {
-				text := strings.Join(art, "\n")
-				for _, want := range []string{"[o]    [o]", ">_", "[=======]"} {
-					if !strings.Contains(text, want) {
-						t.Fatalf("mascot missing %q", want)
-					}
-				}
-				if strings.Count(text, "bqAgent") != 1 {
-					t.Fatal("mascot should have one brand label")
-				}
-			}
-			if len(art) > size.height-2 {
-				t.Fatal("robot must leave vertical breathing room")
-			}
-		})
+		}
+		got := strings.Join(art[:], "\n")
+		if (got == ansi.Strip(got)) != tc.noColor {
+			t.Fatalf("unexpected color output with NoColor=%v: %q", tc.noColor, got)
+		}
+		if dark == "" {
+			dark = got
+		} else if ansi.Strip(got) != ansi.Strip(dark) || got == dark {
+			t.Fatal("light and plain variants should change colors only")
+		}
 	}
 }
 
-func TestStartupRobotRespectsNoColor(t *testing.T) {
-	var colored string
-	for _, noColor := range []bool{false, true} {
-		model := NewModel(&fakeBackend{}, Config{Workspace: t.TempDir(), AgentDir: t.TempDir(), NoColor: noColor})
-		model.width = 100
-		space := make([]string, 53)
-		model.drawStartupArt(space)
-		plain := strings.Join(space, "\n")
-		if noColor && ansi.Strip(plain) != plain {
-			t.Fatal("NO_COLOR robot contains escape codes")
-		}
-		if !noColor {
-			colored = plain
-			if ansi.Strip(plain) == plain {
-				t.Fatal("colored mascot lost all styling")
+func TestStartupBannerResizesWithoutLosingModeNotice(t *testing.T) {
+	for _, mode := range []string{"ask", "run"} {
+		t.Run(mode, func(t *testing.T) {
+			model := NewModel(&fakeBackend{}, Config{Workspace: t.TempDir(), AgentDir: t.TempDir()})
+			model.runtime.Mode = mode
+			model.startup = model.startupLines()
+			model.height = 24
+			updated, _ := model.Update(startupMsg{})
+			model = updated.(Model)
+			for _, width := range []int{160, 48, 36, 80} {
+				updated, _ = model.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+				model = updated.(Model)
+				rows := strings.Split(ansi.Strip(model.View().Content), "\n")
+				visible := strings.Contains(rows[0], "▄▄▄█▄▄▄")
+				if visible != (width != 36) {
+					t.Fatalf("width %d: unexpected banner %q", width, rows[:4])
+				}
+				if visible {
+					if ansi.TruncateLeft(rows[1], 13, "")+ansi.TruncateLeft(rows[2], 13, "") != ansi.Strip(model.startup[1]) {
+						t.Fatalf("width %d: mode notice changed in %q", width, rows[:4])
+					}
+				} else if !strings.Contains(strings.Join(rows, ""), ansi.Strip(model.startup[1])) {
+					t.Fatalf("narrow fallback lost mode notice: %q", rows)
+				}
+				assertLiveFrameFits(t, model)
 			}
-		} else if ansi.Strip(colored) != plain {
-			t.Fatal("color changed the mascot geometry")
-		}
-		for _, row := range space {
-			if ansi.StringWidth(row) > model.contentWidth() {
-				t.Fatal("styled robot wraps outside the frame")
-			}
-		}
+		})
 	}
 }

@@ -1658,15 +1658,18 @@ func (model *Model) resizeInput() {
 
 func (model Model) contentWidth() int { return max(1, model.width-2) }
 
-func (model Model) startupLines() []string {
-	mode := displayMode(model.runtime.Mode)
-	notice := "Run 模式可修改文件或运行命令，请留意工具摘要与工作区边界。"
-	if mode == "Ask" {
-		notice = "Ask 模式仅用于只读问答，不会修改文件或执行命令。"
+func (model Model) startupNotice() (string, string) {
+	if displayMode(model.runtime.Mode) == "Ask" {
+		return "Ask 模式仅用于只读问答，", "不会修改文件或执行命令。"
 	}
+	return "Run 模式可修改文件或运行命令，", "请留意工具摘要与工作区边界。"
+}
+
+func (model Model) startupLines() []string {
+	first, second := model.startupNotice()
 	return []string{
 		model.styles.accent.Render("bqAgent") + "  Harness",
-		model.styles.dim.Render(notice),
+		model.styles.dim.Render(first + second),
 	}
 }
 

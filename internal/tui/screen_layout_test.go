@@ -131,40 +131,28 @@ func TestTranscriptResizeAndClearPreserveOnlyUnprintedRows(t *testing.T) {
 	}
 }
 
-func TestStartupArtCentersInUnusedSpace(t *testing.T) {
+func TestStartupArtSharesTopLeftWithBanner(t *testing.T) {
 	model := toolDrawerModel(t, 0)
 	model.width, model.height = 100, 60
 	model.resizeInput()
 	updated, _ := model.Update(startupMsg{})
 	model = updated.(Model)
 	rows := strings.Split(model.View().Content, "\n")
-	first, last := -1, -1
-	for i, row := range rows {
-		if strings.TrimSpace(row) == ".-o-." {
-			first = i
+	want := []string{
+		"  ▄▄▄█▄▄▄    bqAgent  Harness",
+		" █▀ ▄ ▄ ▀█   Run 模式可修改文件或运行命令，",
+		"██  ▀ ▀  ██  请留意工具摘要与工作区边界。",
+		" ▀▀█▀▀▀█▀▀   / 命令   @ 文件   Esc 中断",
+	}
+	for i, row := range want {
+		if rows[i] != row {
+			t.Fatalf("startup row %d = %q, want %q", i, rows[i], row)
 		}
-		if strings.TrimSpace(row) == "bqAgent" {
-			last = i
-		}
 	}
-	if first < 0 || last < first {
-		t.Fatal("startup ASCII robot missing")
+	if len(rows) != model.frameLimit() || strings.TrimSpace(strings.Join(rows[len(want):len(rows)-len(model.footerLines())], "")) != "" {
+		t.Fatal("startup mascot should leave the remaining conversation area empty")
 	}
-	spaceEnd := len(rows) - len(model.liveLines())
-	above, below := first-len(model.transcript), spaceEnd-last-1
-	if above < 1 || below < above || below-above > 1 {
-		t.Fatalf("art is not vertically centered: above=%d below=%d", above, below)
-	}
-	label := rows[last]
-	left := len(label) - len(strings.TrimLeft(label, " "))
-	right := model.contentWidth() - len(label)
-	if left-right < -1 || left-right > 1 {
-		t.Fatalf("art is not horizontally centered: left=%d right=%d", left, right)
-	}
-	if !strings.Contains(rows[0], "bqAgent") || len(rows) != model.frameLimit() {
-		t.Fatal("startup art moved the banner or changed frame height")
-	}
-	if strings.Contains(strings.Join(model.transcript, "\n"), ".-o-.") {
+	if strings.Contains(strings.Join(model.transcript, "\n"), "▄▄▄█▄▄▄") {
 		t.Fatal("decorative art must not enter conversation history")
 	}
 	assertLiveFrameFits(t, model)
@@ -172,7 +160,7 @@ func TestStartupArtCentersInUnusedSpace(t *testing.T) {
 	updated, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	model = updated.(Model)
 	defer model.active.cancel()
-	if strings.Contains(model.View().Content, ".-o-.") {
+	if strings.Contains(model.View().Content, "▄▄▄█▄▄▄") {
 		t.Fatal("startup art must disappear after submitting a question")
 	}
 }
@@ -184,7 +172,7 @@ func TestStartupArtHidesWhenUnavailable(t *testing.T) {
 			model.width, model.height = 100, 60
 			switch state {
 			case "short":
-				model.height = 12
+				model.height = 8
 			case "narrow":
 				model.width = 20
 			case "resumed":
@@ -195,7 +183,7 @@ func TestStartupArtHidesWhenUnavailable(t *testing.T) {
 			model.resizeInput()
 			updated, _ := model.Update(startupMsg{})
 			model = updated.(Model)
-			if strings.Contains(model.View().Content, ".-o-.") {
+			if strings.Contains(model.View().Content, "▄▄▄█▄▄▄") {
 				t.Fatal("startup art should be hidden")
 			}
 			assertLiveFrameFits(t, model)
@@ -230,12 +218,18 @@ func TestStartupContentStaysAtTopThroughFirstResponse(t *testing.T) {
 			model = updated.(Model)
 			view := model.View()
 			rows := strings.Split(view.Content, "\n")
-			if rows[0] != startup {
-				t.Fatal("startup content moved when the conversation advanced")
-			}
-			for i, row := range model.transcript {
-				if rows[i] != row {
-					t.Fatal("startup content and question should remain at the top")
+			if stage == "input" {
+				if rows[0] != startup {
+					t.Fatal("typing moved the startup banner")
+				}
+			} else {
+				if rows[0] != model.startup[0] {
+					t.Fatal("plain banner should stay at the top after submission")
+				}
+				for i, row := range model.transcript {
+					if rows[i] != row {
+						t.Fatal("startup content and question should remain at the top")
+					}
 				}
 			}
 			if stage == "token" && rows[len(model.transcript)] != "short response" {
