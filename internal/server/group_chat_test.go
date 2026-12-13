@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,12 +23,14 @@ type groupTestClient struct {
 	mu        sync.Mutex
 	responses []agent.AssistantMessage
 	messages  [][]map[string]any
+	tools     [][]tools.Definition
 }
 
-func (client *groupTestClient) CreateChatCompletion(ctx context.Context, _ string, messages []map[string]any, _ []tools.Definition) (agent.AssistantMessage, error) {
+func (client *groupTestClient) CreateChatCompletion(ctx context.Context, _ string, messages []map[string]any, definitions []tools.Definition) (agent.AssistantMessage, error) {
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	client.messages = append(client.messages, messages)
+	client.tools = append(client.tools, definitions)
 	if err := ctx.Err(); err != nil {
 		return agent.AssistantMessage{}, err
 	}
@@ -200,7 +204,7 @@ func TestGroupChatBqagentMentionLetsCoordinatorConsultAndSummarize(t *testing.T)
 	}
 }
 
-func TestGroupChatWithoutMentionIsHandledDirectlyByBqagent(t *testing.T) {
+func TestGroupChatWithoutMentionCanAnswerDirectly(t *testing.T) {
 	root := t.TempDir()
 	log := &groupACPLog{prompts: map[string][]string{}}
 	broker := newGroupTestBroker(root, log, extagent.AgentCodex)
@@ -227,9 +231,97 @@ func TestGroupChatWithoutMentionIsHandledDirectlyByBqagent(t *testing.T) {
 	if externalCalls != 0 {
 		t.Fatalf("codex calls = %d, want 0", externalCalls)
 	}
-	coordinator := newGroupTurnCoordinator(service, response.SessionID, session.GroupConfig{Participants: []string{"bqagent", "codex"}}, nil, nil, nil, nil)
-	if _, ok := coordinator.toolDefinition(); ok {
-		t.Fatal("no-mention turn must not expose external consultation")
+	if !slices.ContainsFunc(client.tools[0], func(d tools.Definition) bool { return d.Function.Name == groupConsultTool }) {
+		t.Fatal("the coordinator must be able to choose whether to delegate")
+	}
+}
+
+func TestGroupChatWithoutMentionPublishesMemberReplies(t *testing.T) {
+	root := t.TempDir()
+	log := &groupACPLog{prompts: map[string][]string{}}
+	broker := newGroupTestBroker(root, log, extagent.AgentClaude, extagent.AgentPi)
+	defer broker.Close()
+	client := &groupTestClient{responses: []agent.AssistantMessage{
+		{Role: "assistant", Content: "你好"},
+		{Role: "assistant", ToolCalls: []agent.ToolCall{
+			{ID: "intro-1", Type: "function", Function: agent.FunctionCall{Name: groupConsultTool, Arguments: `{"participant":"claude","task":"请在群里介绍自己"}`}},
+			{ID: "intro-2", Type: "function", Function: agent.FunctionCall{Name: groupConsultTool, Arguments: `{"participant":"pi","task":"请在群里介绍自己"}`}},
+		}},
+		{Role: "assistant", Content: "我是 bqagent，负责协调大家。"},
+	}}
+	service := NewService(ServiceOptions{WorkspaceRoot: root, Client: client, SystemPrompt: "base", ExternalBroker: broker})
+	first, err := service.HandleTurn(context.Background(), TurnRequest{Message: "大家好", ConversationType: ConversationTypeGroup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordingGroupSink{}
+	response, err := service.HandleTurnWithOptions(context.Background(), TurnRequest{
+		SessionID: first.SessionID, Message: "让大家介绍下自己",
+	}, TurnOptions{GroupEventSink: sink, Stream: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.ReplyKind != groupReplyKindCoordinator || response.Reply != "我是 bqagent，负责协调大家。" {
+		t.Fatalf("coordinator reply = %q (%s)", response.Reply, response.ReplyKind)
+	}
+	if len(sink.events) != 4 || sink.events[0].CallID == sink.events[2].CallID {
+		t.Fatalf("expected two distinct member bubbles, got %+v", sink.events)
+	}
+	for i, member := range []string{"claude", "pi"} {
+		start, reply := sink.events[2*i], sink.events[2*i+1]
+		if start.Kind != "participant_start" || start.Participant != member || reply.CallID != start.CallID ||
+			reply.Kind != "participant_message" || reply.Participant != member || reply.Content != member+" 结论" {
+			t.Fatalf("events for %s = %+v, %+v", member, start, reply)
+		}
+		if prompts := log.prompts[member]; len(prompts) != 1 || !strings.Contains(prompts[0], "请在群里介绍自己") {
+			t.Fatalf("assigned tasks for %s = %v", member, prompts)
+		}
+	}
+	history, err := service.ConversationHistory(response.SessionID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var senders []string
+	for _, message := range history.Messages {
+		senders = append(senders, message.Sender)
+	}
+	if !slices.Equal(senders, []string{"user", "bqagent", "user", "claude", "pi", "bqagent"}) {
+		t.Fatalf("history senders = %v", senders)
+	}
+}
+
+func TestGroupConsultScopeRespectsRosterAndMentions(t *testing.T) {
+	for _, test := range []struct {
+		name                    string
+		members, mentions, want []string
+	}{
+		{"no mentions", []string{"claude", "pi"}, nil, []string{"claude", "pi"}},
+		{"scheduler only", []string{"claude", "pi"}, []string{"bqagent"}, []string{"claude", "pi"}},
+		{"explicit subset", []string{"claude", "pi"}, []string{"bqagent", "pi"}, []string{"pi"}},
+		{"no other members", nil, nil, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := session.GroupConfig{Participants: append([]string{groupScheduler}, test.members...)}
+			coordinator := newGroupTurnCoordinator(nil, "", config, test.mentions, nil, nil, nil)
+			definition, ok := coordinator.toolDefinition()
+			if ok != (len(test.want) > 0) {
+				t.Fatalf("consult tool present = %v, want participants %v", ok, test.want)
+			}
+			if !ok {
+				return
+			}
+			var schema struct {
+				Properties map[string]struct{ Enum []string }
+			}
+			if err := json.Unmarshal(definition.Function.RawParameters, &schema); err != nil {
+				t.Fatal(err)
+			}
+			got := schema.Properties["participant"].Enum
+			slices.Sort(got)
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("allowed participants = %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 

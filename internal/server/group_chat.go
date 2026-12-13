@@ -298,9 +298,13 @@ func promptForGroup(prompt agent.PromptSnapshot, config session.GroupConfig) age
 	}
 	stable += `# Group conversation
 
-You are bqagent in a shared-workspace group conversation. When the user does not mention any participant, handle the task directly yourself without consulting external participants. When the user explicitly mentions @bqagent, act as the coordinator and final synthesizer.
-The current participant roster is: ` + participants + `.
-When consult_group_agent is available, use it when another participant's independent work would improve the answer. You may consult an allowed participant more than once when useful. Every consultation runs in the same workspace and returns into this conversation. Wait for requested consultations, read prior participant conclusions, reconcile conflicts, attribute important findings, and then provide the final consolidated answer yourself. Do not invent participant conclusions or claim a consultation that did not occur. Tasks addressed only to other participants are handled directly by the server and must not be analyzed or summarized by you.`
+You are bqagent, the coordinator of a shared-workspace group. Current members: ` + participants + `.
+
+Without an @mention, infer the user's intent. Answer ordinary questions and greetings yourself. Delegate when the user asks for member participation or when independent work would materially improve the result. Respect requests to work alone or just summarize existing replies.
+
+To involve a member, call consult_group_agent with that member's ID and a concrete task. Each call posts the member's own reply directly to the group. A written invitation does not contact anyone. If the user asks everyone to speak (e.g. "让大家介绍下自己"), call each allowed member individually for a fresh reply, then speak only for yourself. For requests naming members without @, consult just those requested. Never impersonate members, substitute earlier answers for requested new replies, or claim an unmade call. If someone cannot be reached, say so.
+
+Explicit @mentions take priority. The server already calls explicitly tagged external members in order. When also tagged, use their results and only follow up with allowed members as needed. If tagged alone, you may consult any allowed member. Wait for replies, reconcile findings and give a concise conclusion without repeating the individual messages.`
 	return agent.NewFrozenPromptSnapshot(stable, prompt.SessionContext)
 }
 
@@ -344,18 +348,15 @@ type groupVisibleReply struct {
 }
 
 func newGroupTurnCoordinator(service *Service, sessionID string, config session.GroupConfig, mentions []string, messages []map[string]any, sink GroupEventSink, permissionSink extagent.ACPPermissionSink) *groupTurnCoordinator {
+	// Explicit external mentions narrow both direct dispatch and follow-up calls.
+	candidates := mentions
+	if len(mentions) == 0 || (len(mentions) == 1 && mentions[0] == groupScheduler) {
+		candidates = config.Participants
+	}
 	allowed := map[string]bool{}
-	if len(mentions) != 1 || mentions[0] != groupScheduler {
-		for _, participant := range mentions {
-			if participant != groupScheduler {
-				allowed[participant] = true
-			}
-		}
-	} else {
-		for _, participant := range config.Participants {
-			if participant != groupScheduler {
-				allowed[participant] = true
-			}
+	for _, participant := range candidates {
+		if participant != groupScheduler {
+			allowed[participant] = true
 		}
 	}
 	return &groupTurnCoordinator{service: service, sessionID: sessionID, allowed: allowed, baseMessages: messages, eventSink: sink, permissionSink: permissionSink}
@@ -390,7 +391,7 @@ func (coordinator *groupTurnCoordinator) toolDefinition() (tools.Definition, boo
 		"additionalProperties": false,
 	})
 	return tools.Definition{Type: "function", Function: tools.FunctionDefinition{
-		Name: groupConsultTool, Description: "Ask an allowed group participant to work in the shared workspace and return their conclusion to the group.", RawParameters: raw,
+		Name: groupConsultTool, Description: "Assign a task to one group member and publish their own reply to the group. Call once per requested member, even without @mentions.", RawParameters: raw,
 	}}, true
 }
 
@@ -440,7 +441,7 @@ func (coordinator *groupTurnCoordinator) consult(ctx context.Context, participan
 
 func (coordinator *groupTurnCoordinator) participantPrompt(participant, task string) string {
 	contextText := sharedGroupContext(coordinator.baseMessages, coordinator.replies)
-	return fmt.Sprintf(`You are @%s, a member of a bqagent-coordinated group conversation. Work directly in the shared workspace when the task requires it. The following bounded transcript is the authoritative current group context and may overlap with context from your external session. Read other members' conclusions before responding. Return a concise, self-contained conclusion for the group; do not try to dispatch another agent.
+	return fmt.Sprintf(`You are @%s, a member of a bqagent-coordinated group conversation. Your reply is posted directly to the group under your name. Speak for yourself and address the user directly. Work in the shared workspace when the task requires it. The following bounded transcript is the authoritative current group context and may overlap with context from your external session. Read other members' conclusions before responding. Return a concise, self-contained reply and do not try to dispatch another agent.
 
 <shared_group_context>
 %s

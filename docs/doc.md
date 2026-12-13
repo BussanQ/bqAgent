@@ -263,7 +263,7 @@ Bash 命令在 Linux/macOS 上使用独立进程组，在 Windows 上使用 Job 
 
 WebUI 单聊的输入框下方有「对话 Agent」下拉框。在 Run 模式中选择当前工作区已检测到的 Agent，例如选 `codex` 后直接输入“解释这个函数”，无需再加 `/codex`。下一轮可选 `pi` 征求另一个意见，也可选 `bqagent` 让内置模型直接回答。回复标注实际回答者；重新打开历史会话会恢复上次使用的 Agent。安装后未出现在列表中，可在「系统诊断」查看探测结果，并重启服务重新探测。
 
-切换时，各外部 Agent 保留各自的会话 ID；切回时使用自己的上下文，不会自动获得另一位 Agent 的完整对话。手写 `/pi <任务>` 等路由优先于下拉选择。`/default` 是显式重置，会清除该单聊保存的外部绑定；仅想临时使用内置模型时，选 `bqagent` 即可。Ask 模式只由 bqagent 回答；群聊仍通过 `@成员名` 指定回答者。
+切换时，各外部 Agent 保留各自的会话 ID；切回时使用自己的上下文，不会自动获得另一位 Agent 的完整对话。手写 `/pi <任务>` 等路由优先于下拉选择。`/default` 是显式重置，会清除该单聊保存的外部绑定；仅想临时使用内置模型时，选 `bqagent` 即可。Ask 模式只由 bqagent 回答；群聊由 bqagent 按需调度，也可通过 `@成员名` 指定回答者。
 
 选中外部 Agent 后，「对话 Agent」旁边的「模型」菜单会读取实际回答者的模型列表。例如，选中 Codex 后输入 `/pi 检查这个函数`，菜单会显示 Pi 的模型。删掉 `/pi` 就能继续选择 Codex 的模型。每个 Agent 在同一单聊里分别沿用上次成功使用的模型。回复生成期间也可以预选模型与推理强度，下一条发给该 Agent 的普通消息会使用这组设置。Pi 的选项包含 provider，便于区分同名模型。模型目录为空或读取失败时可点击「重试」。CLI 和 Codex App Server 的新会话与已有会话都支持在目录加载期间选择「输入模型 ID…」。ACP 的模型选项由该会话公布。
 
@@ -336,7 +336,15 @@ export AGENT_CODEX_APP_SERVER_ARGS='app-server proxy'
 
 WebUI 单聊优先使用 `pi --mode rpc`。如果发送任务前的只读探测未能取得原生会话 ID，会改用 JSON 模式。CLI 群聊成员和普通命令行调用使用 `pi --mode json`。两种方式都通过 `--session <ID>` 延续 Pi 会话。安装并配置 Pi 后，重启 bqAgent 即可在新群聊中使用 `@pi`；已有群聊可通过“添加成员”加入 Pi。普通会话可使用 `/pi <任务>`，通过 `/default` 返回内置 Agent。可用 `AGENT_PI_CLI_CMD` 指定可执行文件；`AGENT_PI_CLI_ARGS` 覆盖参数时需保留 `--mode json`，不要使用 `--no-session`、`--continue`、`--resume` 或指定固定 session，以免破坏群聊之间的会话隔离。
 
-WebUI 的“新会话”菜单还可以创建群聊。外部 Agent 在服务启动后异步检测，不阻塞服务启动；需要检测结果的请求会等待后台探测完成，再将可用 Agent 与 bqagent 一起加入初始成员名单。成员栏的“添加成员”按钮可以把创建时未加入、当前已检测可用的 Agent 追加到现有群聊；鼠标悬停在外部成员上会显示删除按钮。成员变更会持久化，删除成员不会清除其历史发言和外部 session，重新添加后仍可延续上下文；调度员 bqagent 不可删除。未 @ 任何成员的任务由 bqagent 直接处理，不调度外部成员。直接发送给 `@codex`、`@opencode` 等外部成员的任务只由对应成员处理，bqagent 不再参与分析或自动汇总；只有用户明确 `@bqagent` 时，bqagent 才会调度外部成员并在其完成后给出最终汇总，也可以在后续轮次 `@bqagent` 汇总共享上下文里的既有结论。成员顺序共享同一个 workspace 和群聊上下文，各自结论会单独显示。群聊仅支持 Run 模式；普通会话中的 `/codex`、`/opencode` 粘性路由保持不变。群聊编排属于通用服务能力，本期仅 WebUI 提供入口。
+WebUI 的“新会话”菜单还可以创建群聊。外部 Agent 在服务启动后异步检测，不阻塞服务启动；需要检测结果的请求会等待后台探测完成，再将可用 Agent 与 bqagent 一起加入初始成员名单。成员栏的“添加成员”按钮可以把创建时未加入、当前已检测可用的 Agent 追加到现有群聊；鼠标悬停在外部成员上会显示删除按钮。成员变更会持久化，删除成员不会清除其历史发言和外部 session，重新添加后仍可延续上下文；调度员 bqagent 不可删除。
+
+群聊中可以直接描述任务，也可以用 `@` 指定回答者。
+
+- 不带 `@` 时，bqagent 根据意图决定自己回答或调度群成员。例如“让大家介绍下自己”会要求各成员分别发言，“请 Claude 和 Pi 分别审查这次改动”会要求这两位成员参与。普通问候和仅汇总已有结论的请求可由 bqagent 直接回答。
+- 只 `@` 外部成员时，服务按点名顺序调用这些成员，bqagent 不再额外汇总。
+- 只 `@bqagent` 时，调度员可以邀请群内任一外部成员。若同时点名外部成员，例如 `@bqagent @claude @pi 分别审查并汇总`，服务先依次调用 Claude 和 Pi，bqagent 只能追问这两位成员并负责汇总。
+
+成员在同一个 workspace 中依次执行，共享群聊上下文，并以各自的身份在群里回复。群聊仅支持 Run 模式；普通会话中的 `/codex`、`/opencode` 粘性路由保持不变。群聊编排属于通用服务能力，本期仅 WebUI 提供入口。
 
 ## 系统诊断与就绪检查
 
@@ -602,7 +610,7 @@ WebUI 的聊天、文件树、预览、状态、停止和 Trace 请求会携带 
 
 `GET /` 提供一个自包含的单页网页对话界面。页面以原生 TypeScript + Vite 开发，生产构建生成哈希化 JS/CSS；入口、资源和 favicon 全部通过 `go:embed` 打入同一个二进制，运行时没有 Node.js、CDN 或磁盘静态文件依赖。浏览器打开 `http://127.0.0.1:8080` 即可直接对话。界面支持明暗主题，并会安全渲染 Markdown 标题、列表、任务列表、表格、引用、链接、图片与带复制按钮的代码块，适合直接阅读 README 等 `.md` 内容。回复通过 `POST /api/v1/webui/chat` 以 Server-Sent Events 逐字流式返回；发送后按钮会切换为停止按钮，通过与渠道无关的 `POST /api/v1/chat/stop` 接口按 `turn_id` 取消当前模型请求和工具执行。取消注册表位于共享对话服务中，其他通道后续接入时无需依赖 WebUI。`event: progress` 会持续报告迭代轮次和工具活动。WebUI 默认不设置固定阶段轮数、阶段时间或整轮超时，会在同一次请求中持续执行到最终回复。流式模型 HTTP 请求不使用 `http.Client` 总时限，但从请求发出起受 `LLM_STREAM_IDLE_TIMEOUT` watchdog 约束；响应头、SSE 数据和 heartbeat 都会续期。请求生命周期还受浏览器断连、显式停止、主动启用的阶段 deadline 或服务关闭控制。非流式模型请求仍保留默认两分钟客户端超时。重复工具调用和连续失败仍受循环保护，整体循环仍受 `AGENT_MAX_ITERATIONS`（默认 1000）的失控安全阀约束。需要人工分阶段时，可显式配置正值的 `WEBUI_STAGE_MAX_ITERATIONS` 或 `WEBUI_STAGE_TIMEOUT`，恢复持久化阶段总结和“继续”机制。该网页渠道默认开启，可在[环境变量配置](#环境变量配置)中关闭。
 
-“新会话”菜单支持普通会话和群聊。外部 Agent 在服务启动后异步检测，Broker 立即可用；外部路由、子 Agent 和群聊成员查询会在需要时等待探测结果。群聊使用独立的 `conversation_type=group` session，初始成员名单为 bqagent 加当前检测可用的外部 Agent；`POST /api/v1/webui/group/participants` 和成员栏的“添加成员”按钮可以追加成员，`DELETE` 同一路径或成员标签悬停显示的删除按钮可以移除外部成员。成员变更持久化，但移除不会清除历史发言或外部 session；调度员 bqagent 不可移除。无 @ 的任务由 bqagent 直接处理且不开放外部成员调度。`@成员` 是硬路由且按出现顺序执行；仅 @ 外部成员时，任务直接由对应成员处理并结束该轮，bqagent 不参与分析或汇总。只有当前轮明确包含 `@bqagent` 时，bqagent 才能通过 `consult_group_agent` 邀请或追问成员，并在成员完成后汇总。所有成员使用同一 workspace，前序成员结论会加入后续成员的受预算约束共享上下文，并通过 `participant_start`、`participant_message`、`participant_error` SSE 事件单独展示。每个外部成员在同一群聊下保留独立外部 session。群聊仅允许 Run，TUI 暂不提供群聊入口。
+“新会话”菜单支持普通会话和群聊。外部 Agent 在服务启动后异步检测，Broker 立即可用；外部路由、子 Agent 和群聊成员查询会在需要时等待探测结果。群聊使用独立的 `conversation_type=group` session，初始成员名单为 bqagent 加当前检测可用的外部 Agent；`POST /api/v1/webui/group/participants` 和成员栏的“添加成员”按钮可以追加成员，`DELETE` 同一路径或成员标签悬停显示的删除按钮可以移除外部成员。成员变更持久化，但移除不会清除历史发言或外部 session；调度员 bqagent 不可移除。无 `@` 或只 `@bqagent` 时，调度员可以按需通过 `consult_group_agent` 邀请群内外部成员，每次调用由一位成员独立回复。显式 `@成员` 按出现顺序执行，只有同时 `@bqagent` 时调度员才会跟进这些指定成员并汇总。所有成员使用同一 workspace，前序成员结论会加入后续成员的受预算约束共享上下文，并通过 `participant_start`、`participant_message`、`participant_error` SSE 事件单独展示。每个外部成员在同一群聊下保留独立外部 session。群聊仅允许 Run，TUI 暂不提供群聊入口。
 
 输入区还提供“推理强度”选择器，包含**自动、低、中、高、最高（max）**五档。默认“自动”不会向上游发送 effort 参数，因此保持模型或供应商的默认行为；选择会保存在浏览器 `localStorage` 中，并随每次 WebUI 请求显式发送，但不会写入 session 元数据。非自动档位在 OpenAI Chat Completions 中映射为 `reasoning_effort`，在 OpenAI Responses 中映射为 `reasoning.effort`，在 Anthropic Messages 中映射为 adaptive `thinking` 与 `output_config.effort`。
 
