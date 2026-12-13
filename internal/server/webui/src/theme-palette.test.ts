@@ -91,3 +91,10 @@ it("draws a themed scrollbar thumb on both dropdown scrolling surfaces", () => {
   expect(picker?.style.scrollbarWidth).toBe("thin");
   expect(picker?.style.scrollbarColor).toBe("var(--text-muted) transparent");
 });
+
+it("keeps muted workspace text readable on dark chat and sidebar surfaces", () => {
+  const dark = palette(':root[data-theme="dark"]');
+  for (const surface of ["--cosmos-end", "--sidebar-bg", "--panel-strong", "--bubble-user"]) {
+    expect(contrast(color(dark["--text-muted"]), color(dark[surface])), surface).toBeGreaterThanOrEqual(4.5);
+  }
+});

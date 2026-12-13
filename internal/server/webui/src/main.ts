@@ -54,6 +54,7 @@ import { createDoctorController } from "./doctor-controller";
   const THEME_KEY = "bqagent.webui.theme";
   const REASONING_EFFORT_KEY = "bqagent.webui.reasoning-effort";
   const thread = byId<HTMLDivElement>("thread");
+  const welcomeMarkup = byId<HTMLDivElement>("empty").outerHTML;
   const main = byId<HTMLElement>("main");
   const conversationList = byId<HTMLDivElement>("conversation-list");
   const conversationNew = byId<HTMLButtonElement>("conversation-new");
@@ -226,7 +227,7 @@ import { createDoctorController } from "./doctor-controller";
     addWorkspacePath: (...args) => addWorkspacePath(...args),
     setAttachmentMenu: (...args) => setAttachmentMenu(...args),
     setChatMode: (...args) => setChatMode(...args),
-    emptyMarkup: (...args) => emptyMarkup(...args),
+    emptyMarkup: () => welcomeMarkup,
   });
   const commandQueue = new CommandQueue(byId("command-queue"), api, {
     turn: () => currentTurnId,
@@ -511,6 +512,7 @@ import { createDoctorController } from "./doctor-controller";
       var time = document.createElement("span");
       time.className = "conversation-time";
       time.textContent = formatConversationTime(conversation.updated_at);
+      button.appendChild(createIcon("chat", "conversation-icon"));
       button.appendChild(title);
       if (conversation.active_turn_id) {
         const label = document.createElement("span");
@@ -570,7 +572,7 @@ import { createDoctorController } from "./doctor-controller";
         setChatMode("run");
         setConversationType("default", null);
         clearPendingAttachments();
-        thread.innerHTML = emptyMarkup();
+        thread.innerHTML = welcomeMarkup;
         clearTaskProgress();
         providerController.loadRuntimeModel();
       }
@@ -716,7 +718,7 @@ import { createDoctorController } from "./doctor-controller";
       }
     });
     for (const [turn,stack] of turnStacks) edits.render(turn,stack);
-    if (!payload.messages || !payload.messages.length) thread.innerHTML = emptyMarkup();
+    if (!payload.messages || !payload.messages.length) thread.innerHTML = welcomeMarkup;
     if (payload.forked_from) {
       const marker = forkSourceMarker(payload.forked_from, origin => void jumpToForkSource(origin));
       const after = replyAnchor(thread,payload.forked_from.target)?.closest(".msg");
@@ -782,7 +784,7 @@ import { createDoctorController } from "./doctor-controller";
     const name = user ? "你" : sender || builtinAgent;
     const external = !user && name !== builtinAgent;
     msg.classList.toggle("participant", external);
-    msg.querySelector(".avatar")!.replaceChildren(user ? "你" : external ? name.slice(0, 2).toUpperCase() : createIcon("bot"));
+    msg.querySelector(".avatar")!.replaceChildren(user ? createIcon("user-round") : external ? name.slice(0, 2).toUpperCase() : createIcon("bot"));
     msg.querySelector(".message-label")!.textContent = !user && !external && conversationType === "group" ? "bqagent · 调度汇总" : name;
   }
 
@@ -1132,20 +1134,6 @@ import { createDoctorController } from "./doctor-controller";
     if (bubble) bubble.classList.remove("is-streaming");
   }
 
-  function emptyMarkup(): string {
-    return '' +
-      '<div class="empty" id="empty">' +
-      '<div class="empty-mark" aria-hidden="true">' + iconMarkup("bot") + '</div>' +
-      '<div class="big"><span class="prompt-prefix">&gt;</span>今天想探索什么？</div>' +
-      '<p>bqagent 已就绪，可以帮你拆解问题、写代码、查资料或整理复杂思路。</p>' +
-      '<p class="galaxy-hint">拖动探索四大星区 · 边界循环相连 · 双击归位</p>' +
-      '<div class="prompts" aria-label="快捷提示">' +
-      '<button class="prompt" type="button">' + iconMarkup("folder-tree") + '<strong>理解项目</strong><span>帮我梳理这个项目的结构</span></button>' +
-      '<button class="prompt" type="button">' + iconMarkup("list-todo") + '<strong>制定计划</strong><span>把这个想法拆成执行步骤</span></button>' +
-      '<button class="prompt" type="button">' + iconMarkup("code-xml") + '<strong>审查代码</strong><span>检查一段代码里的风险</span></button>' +
-      '</div></div>';
-  }
-
   function renderRestoredAssistant(bubble: HTMLDivElement, message: ConversationMessage): void {
     if (message.summary) { renderAgentSummary(bubble, message.summary, false); return; }
     if (message.plan) { renderAgentPlan(bubble,message.plan,message.content); return; }
@@ -1336,7 +1324,7 @@ import { createDoctorController } from "./doctor-controller";
     var themeIcon = themeToggle.querySelector("use");
     if (themeIcon) themeIcon.setAttribute("href", theme === "dark" ? "#icon-sun" : "#icon-moon");
     var themeColor = document.querySelector('meta[name="theme-color"]');
-    if (themeColor) themeColor.setAttribute("content", theme === "dark" ? "#030711" : "#ffffff");
+    if (themeColor) themeColor.setAttribute("content", theme === "dark" ? "#131722" : "#ffffff");
     refreshParticlePalette();
     refreshParticleCapability();
     redrawParticleField();
@@ -2250,7 +2238,7 @@ import { createDoctorController } from "./doctor-controller";
     clearPendingAttachments();
     setAttachmentMenu(false);
     setReasoningEffortMenu(false);
-    thread.innerHTML = emptyMarkup();
+    thread.innerHTML = welcomeMarkup;
     clearTaskProgress();
     renderConversationList();
     statusEl.textContent = "在线";

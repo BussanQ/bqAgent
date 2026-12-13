@@ -120,3 +120,18 @@ describe("conversation header space", () => {
     expect(column.style.getPropertyValue("--conversation-top-inset")).toBe("");
   });
 });
+
+it("keeps quick prompt text and accessible controls intact when the welcome panel is restored", () => {
+  const page = new DOMParser().parseFromString(readFileSync("index.html", "utf8"), "text/html");
+  const thread = page.getElementById("thread")!;
+  const welcome = page.getElementById("empty")!.outerHTML;
+  thread.replaceChildren();
+  thread.innerHTML = welcome;
+  expect(thread.querySelector(".empty-mark")?.getAttribute("aria-hidden")).toBe("true");
+  const prompts = thread.querySelectorAll<HTMLButtonElement>(".prompts button.prompt");
+  expect(Array.from(prompts, button => [button.type, button.querySelector("span")?.textContent])).toEqual([
+    ["button", "帮我梳理这个项目的结构"],
+    ["button", "把这个想法拆成执行步骤"],
+    ["button", "检查一段代码里的风险"],
+  ]);
+});

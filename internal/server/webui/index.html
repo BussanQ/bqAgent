@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<meta name="theme-color" content="#030711" />
+<meta name="theme-color" content="#131722" />
 <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="256x256" />
 <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
 <title>bqagent</title>
@@ -12,6 +12,7 @@
 <body class="auth-pending">
   <!-- Lucide icons via Iconify (MIT): https://icon-sets.iconify.design/lucide/ -->
   <svg class="icon-sprite" aria-hidden="true" focusable="false">
+    <symbol id="icon-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M20.5 11.5A8.5 8.5 0 0 1 8 19l-5 1.5L4.5 16a8.5 8.5 0 1 1 16-4.5Z"/></symbol>
     <symbol id="icon-user-round" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></g></symbol>
     <symbol id="icon-key-round" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="16" cy="8" r="5"/><path d="m12.5 11.5-9 9H2v-4l4-4h3l1-1"/></g></symbol>
     <symbol id="icon-activity" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2 12h4l3-9 6 18 3-9h4"/></symbol>
@@ -117,7 +118,7 @@
           <button type="button" role="menuitem" data-conversation-type="group"><strong>群聊会话</strong><span>无 @ 由 bqagent 处理，@成员可定向交互</span></button>
         </div>
       </div>
-      <div class="conversation-sidebar-heading">对话</div>
+      <div class="conversation-sidebar-heading">历史对话</div>
       <div class="conversation-list" id="conversation-list"><div class="conversation-list-state">正在加载…</div></div>
       <div class="conversation-context-menu" id="conversation-context-menu" role="menu" aria-label="对话操作" hidden>
         <button class="conversation-context-action" id="conversation-delete" type="button" role="menuitem">
@@ -192,9 +193,9 @@
   <main id="main">
     <div class="thread" id="thread">
       <div class="empty" id="empty">
-        <div class="empty-mark" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#icon-bot"></use></svg></div>
-        <div class="big"><span class="prompt-prefix">&gt;</span>今天想探索什么？</div>
-        <p>bqagent 已就绪，可以帮你拆解问题、写代码、查资料或整理复杂思路。</p>
+        <div class="empty-mark" aria-hidden="true"></div>
+        <h2 class="big">今天想探索什么？</h2>
+        <p>bqagent 已就绪，可以帮你拆解问题、<span>写代码、查资料或整理复杂思路。</span></p>
         <p class="galaxy-hint">拖动探索四大星区 · 边界循环相连 · 双击归位</p>
         <div class="prompts" aria-label="快捷提示">
           <button class="prompt" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder-tree"></use></svg><strong>理解项目</strong><span>帮我梳理这个项目的结构</span></button>
@@ -271,6 +272,7 @@
       </details>
       <div class="reasoning-effort" id="reasoning-effort">
         <button class="reasoning-effort-trigger" id="reasoning-effort-toggle" type="button" title="推理强度" aria-label="推理强度：高" aria-expanded="false" aria-controls="reasoning-effort-menu">
+          <svg class="ui-icon effort-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-brain-circuit"></use></svg>
           <span id="reasoning-effort-label">高</span>
           <svg class="ui-icon reasoning-chevron" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
         </button>
@@ -285,7 +287,7 @@
         </div>
       </div>
       <button class="send" id="send" type="button" title="发送" aria-label="发送">
-        <svg class="ui-icon send-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-send"></use></svg>
+        <svg class="ui-icon send-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-up"></use></svg>
         <svg class="stop-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-square"></use></svg>
       </button>
     </div>

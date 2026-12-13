@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180" fill="none">
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#8da6ff" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#8297ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ceramic" cx=".33" cy=".17" r=".86">
+      <stop stop-color="white"/>
+      <stop offset=".44" stop-color="#f2f7ff"/>
+      <stop offset=".73" stop-color="#cedcff"/>
+      <stop offset=".93" stop-color="#899de6"/>
+      <stop offset="1" stop-color="#c4ceff"/>
+    </radialGradient>
+    <radialGradient id="blue" cx=".32" cy=".15" r=".9">
+      <stop stop-color="#96f0ff"/>
+      <stop offset=".4" stop-color="#598dff"/>
+      <stop offset=".86" stop-color="#4047d8"/>
+      <stop offset="1" stop-color="#8682ff"/>
+    </radialGradient>
+    <radialGradient id="glass" cx=".36" cy="1.1" r="1.12">
+      <stop stop-color="#264482"/>
+      <stop offset=".53" stop-color="#0e1b40"/>
+      <stop offset=".78" stop-color="#101934"/>
+      <stop offset="1" stop-color="#415786"/>
+    </radialGradient>
+    <radialGradient id="moon" cx=".28" cy=".2" r=".8">
+      <stop stop-color="#fff2b9"/>
+      <stop offset=".55" stop-color="#ffba78"/>
+      <stop offset="1" stop-color="#fa8392"/>
+    </radialGradient>
+    <linearGradient id="led" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".44" stop-color="#a5faff"/>
+      <stop offset="1" stop-color="#42baff"/>
+    </linearGradient>
+    <path id="spark" d="M0-10Q1-1 8 0Q1 1 0 10Q-1 1-8 0Q-1-1 0-10"/>
+    <g id="eyes">
+      <rect x="135" y="69" width="9" height="18" rx="4.5"/>
+      <rect x="174" y="69" width="9" height="18" rx="4.5"/>
+    </g>
+    <filter id="blur" x="-50%" y="-100%" width="200%" height="300%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+  </defs>
+  <ellipse cx="160" cy="89" rx="150" ry="90" fill="url(#halo)"/>
+  <g transform="rotate(-13 160 96)" stroke="#859eff">
+    <ellipse cx="160" cy="96" rx="144" ry="33" stroke-opacity=".42"/>
+    <ellipse cx="160" cy="96" rx="123" ry="25" stroke-opacity=".55" stroke-dasharray="2 5"/>
+    <circle cx="26" cy="83" r="3.5" fill="#8ea1ff" stroke="none"/>
+    <circle cx="258" cy="116" r="5" fill="url(#moon)" stroke="none"/>
+  </g>
+  <use href="#spark" x="81" y="53" fill="#77b9ff"/>
+  <use href="#spark" x="255" y="118" fill="#a396ff"/>
+  <use href="#spark" transform="translate(61 96) scale(.55)" fill="#ffbb67"/>
+  <use href="#spark" transform="translate(202 23) scale(.6)" fill="#809eff"/>
+  <circle cx="244" cy="41" r="8" fill="url(#blue)"/>
+  <circle cx="97" cy="145" r="4" fill="url(#blue)"/>
+  <circle cx="287" cy="98" r="2" fill="#899fff"/>
+  <ellipse cx="160" cy="165" rx="33" ry="4" fill="#627dff" opacity=".28" filter="url(#blur)"/>
+  <g transform="rotate(-7 160 84)">
+    <path d="M160 42V24" stroke="#8da0db" stroke-width="4"/>
+    <circle cx="160" cy="22" r="7.5" fill="url(#blue)"/>
+    <ellipse cx="160" cy="120" rx="31" ry="32" fill="url(#ceramic)" stroke="#b7c8ff"/>
+    <ellipse cx="160" cy="112" rx="30" ry="10" fill="#3e54aa" opacity=".42" filter="url(#blur)"/>
+    <use href="#spark" transform="translate(158 132) scale(.81)" fill="#587aff"/>
+    <ellipse cx="117" cy="122" rx="11" ry="20" transform="rotate(38 117 122)" fill="url(#ceramic)" stroke="#b7c8ff"/>
+    <ellipse cx="209" cy="106" rx="11" ry="20" transform="rotate(35 209 106)" fill="url(#ceramic)" stroke="#b7c8ff"/>
+    <rect x="99" y="60" width="122" height="34" rx="14" fill="url(#blue)"/>
+    <rect x="107" y="35" width="106" height="79" rx="36" fill="url(#ceramic)" stroke="#d7e3ff"/>
+    <path d="M118 56Q127 38 149 38H170" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+    <rect x="116" y="50" width="85" height="55" rx="25" fill="url(#glass)" stroke="#a1b3e2" stroke-width="2"/>
+    <path d="M123 67Q129 53 145 54H166" stroke="white" stroke-opacity=".28" stroke-width="2.5" stroke-linecap="round"/>
+    <use href="#eyes" fill="#29b9ff" filter="url(#blur)"/>
+    <use href="#eyes" fill="url(#led)"/>
+    <path d="M154 86Q159 91 164 86" stroke="#99edff" stroke-width="2.8" stroke-linecap="round"/>
+  </g>
+</svg>
