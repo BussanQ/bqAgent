@@ -64,7 +64,12 @@ func TestSkillArgumentsSupportFuzzySearch(t *testing.T) {
 		{name: "subsequence", input: "/skill kzw", want: []string{"khazix-writer"}},
 		{name: "case insensitive", input: "/SKILL KZW", want: []string{"khazix-writer"}},
 		{name: "unicode label", input: "/skill 简释", want: []string{"eli5"}},
+		{name: "exact name", input: "/skill eli5", want: []string{"eli5"}},
 		{name: "multiple matches", input: "/skill wt", want: []string{"khazix-writer", "wechat-title"}},
+		{name: "name followed by space", input: "/skill eli5 "},
+		{name: "name followed by newline", input: "/skill eli5\n"},
+		{name: "prompt ends in space", input: "/skill eli5 解释一下 "},
+		{name: "prompt matches another skill", input: "/SKILL eli5 解释一下 writer"},
 		{name: "wrong order", input: "/skill wzk"},
 		{name: "no match", input: "/skill missing"},
 	} {
@@ -76,8 +81,8 @@ func TestSkillArgumentsSupportFuzzySearch(t *testing.T) {
 				t.Fatalf("suggestions = %+v, panelOpen = %v, want %v", model.suggestions, model.panelOpen, test.want)
 			}
 			for i, want := range test.want {
-				if model.suggestions[i].value != "/skill "+want {
-					t.Fatalf("suggestion %d = %q, want %q", i, model.suggestions[i].value, "/skill "+want)
+				if model.suggestions[i].value != "/skill "+want+" " {
+					t.Fatalf("suggestion %d = %q, want %q", i, model.suggestions[i].value, "/skill "+want+" ")
 				}
 			}
 			if len(test.want) == 1 {
@@ -85,8 +90,8 @@ func TestSkillArgumentsSupportFuzzySearch(t *testing.T) {
 					model.input.setValue(test.input)
 					model.refreshSuggestions()
 					model.handleKey(tea.KeyPressMsg{Code: key})
-					if model.input.value() != "/skill "+test.want[0] || model.active != nil {
-						t.Fatalf("completion = %q, active = %v", model.input.value(), model.active)
+					if model.input.value() != "/skill "+test.want[0]+" " || model.active != nil || model.panelOpen {
+						t.Fatalf("completion = %q, active = %v, panelOpen = %v", model.input.value(), model.active, model.panelOpen)
 					}
 				}
 			}
@@ -94,18 +99,41 @@ func TestSkillArgumentsSupportFuzzySearch(t *testing.T) {
 	}
 }
 
+func TestSkillCompletionKeepsPromptOutOfSearch(t *testing.T) {
+	backend := &fakeBackend{commands: []Command{{Name: "/skill", Arguments: []CommandArgument{{Value: "eli5"}, {Value: "writer"}}}}}
+	model := NewModel(backend, Config{Context: context.Background(), Workspace: t.TempDir(), AgentDir: t.TempDir(), NoColor: true})
+	model.input.setValue("/skill el")
+	model.refreshSuggestions()
+	model.handleKey(tea.KeyPressMsg{Code: tea.KeyTab})
+	model.handleKey(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if !model.panelOpen || len(model.suggestions) != 1 {
+		t.Fatal("deleting the separator should resume skill search")
+	}
+	for _, r := range " writer" {
+		model.handleKey(tea.KeyPressMsg{Code: r, Text: string(r)})
+		if model.panelOpen {
+			t.Fatalf("skill search reopened for %q", model.input.value())
+		}
+	}
+	model.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if model.active == nil || len(model.history) != 1 || model.history[0] != "/skill eli5 writer" {
+		t.Fatalf("Enter should submit the full prompt, history = %v", model.history)
+	}
+	model.active.cancel()
+}
+
 func TestCommandArgumentsBeyondFirstPageRemainReachable(t *testing.T) {
 	var skills []CommandArgument
 	for i := 0; i < 12; i++ {
 		skills = append(skills, CommandArgument{Value: fmt.Sprintf("skill-%02d", i)})
 	}
-	for _, test := range []struct{ input, last string }{{"/agent ", "/agent cleanup"}, {"/skill ", "/skill skill-11"}} {
+	for _, test := range []struct{ input, last string }{{"/agent ", "/agent cleanup"}, {"/skill ", "/skill skill-11 "}} {
 		t.Run(test.input, func(t *testing.T) {
 			model := NewModel(&fakeBackend{commands: []Command{{Name: "/skill", Arguments: skills}}}, Config{Context: context.Background(), Workspace: t.TempDir(), AgentDir: t.TempDir(), NoColor: true})
 			model.input.setValue(test.input)
 			model.refreshSuggestions()
 			model.handleKey(tea.KeyPressMsg{Code: tea.KeyUp})
-			if !strings.Contains(model.renderSuggestions(100), "› "+test.last) {
+			if !strings.Contains(model.renderSuggestions(100), "› "+strings.TrimSpace(test.last)) {
 				t.Fatalf("last argument missing: %+v", model.suggestions)
 			}
 			model.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})

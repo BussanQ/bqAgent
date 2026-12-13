@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"bqagent/internal/chatcommand"
@@ -1271,10 +1272,19 @@ func (model *Model) refreshSuggestions() {
 		model.closePanel()
 		return
 	}
-	model.commands = mergeCommands(model.backend.Commands())
 	fields := strings.Fields(value)
-	parameterPicker := len(fields) > 0 && (strings.EqualFold(fields[0], "/model") || strings.EqualFold(fields[0], "/effort"))
+	skillCommand := strings.EqualFold(fields[0], "/skill")
 	trailingSpace := strings.HasSuffix(rawValue, " ")
+	if skillCommand {
+		// Only the first argument names a skill. Everything after it is prompt text.
+		trailingSpace = strings.TrimRightFunc(rawValue, unicode.IsSpace) != rawValue
+		if len(fields) > 2 || len(fields) == 2 && trailingSpace {
+			model.closePanel()
+			return
+		}
+	}
+	model.commands = mergeCommands(model.backend.Commands())
+	parameterPicker := strings.EqualFold(fields[0], "/model") || strings.EqualFold(fields[0], "/effort")
 	suggestions := make([]suggestion, 0)
 	seenSuggestions := make(map[string]struct{})
 	appendSuggestion := func(item suggestion) {
@@ -1305,15 +1315,19 @@ func (model *Model) refreshSuggestions() {
 			}
 			for _, argument := range command.Arguments {
 				matches := strings.HasPrefix(strings.ToLower(argument.Value), strings.ToLower(prefix)) || (argument.Label != "" && strings.Contains(strings.ToLower(argument.Label), strings.ToLower(prefix)))
-				if strings.EqualFold(command.Name, "/skill") {
+				if skillCommand {
 					matches = isSubsequence(strings.ToLower(argument.Value), strings.ToLower(prefix)) || (argument.Label != "" && isSubsequence(strings.ToLower(argument.Label), strings.ToLower(prefix)))
 				}
 				if matches {
-					label := ""
+					completion := command.Name + " " + argument.Value
+					label := completion
 					if argument.Label != "" {
 						label = command.Name + " " + argument.Label
 					}
-					appendSuggestion(suggestion{value: command.Name + " " + argument.Value, label: label, description: argument.Description, confirm: parameterPicker})
+					if skillCommand {
+						completion += " "
+					}
+					appendSuggestion(suggestion{value: completion, label: label, description: argument.Description, confirm: parameterPicker})
 				}
 			}
 		}
