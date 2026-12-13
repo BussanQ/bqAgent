@@ -328,6 +328,7 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 	loopGuard.investigation.limit = a.investigationRoundLimit
 	truncatedToolRecoveries := 0
 	emptyFinalRecoveries := 0
+	var reviewTail []map[string]any
 	defer func() {
 		logTurnTiming(a.logWriter, actualIterations, time.Since(startedAt), err)
 	}()
@@ -365,14 +366,19 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		definitions := loopGuard.filterDefinitions(a.toolDefinitionsForRun())
 		completionOptions := ChatCompletionOptions{ReasoningEffort: a.reasoningEffort, ServiceTier: a.serviceTier}
 		completionOptions.PromptCache = buildPromptCacheOptions(a.apiType, a.model, a.prompt, definitions, completionOptions)
-		requestMessages, _, budgetErr := a.buildRequestMessagesChecked(explorationCtx, messages, definitions, completionOptions)
+		requestMessages, _, budgetErr := a.buildRequestMessagesWithTail(explorationCtx, messages, definitions, completionOptions, reviewTail)
 		if budgetErr != nil {
 			return "", updatedMessages, budgetErr
 		}
-		if recordErr := a.recordRequestTaskContext(messages, requestMessages); recordErr != nil {
+		// Only the repair request sees the review. Keep it out of history,
+		// checkpoints and subsequent turns.
+		historyLen := len(requestMessages) - len(reviewTail)
+		history := requestMessages[:historyLen:historyLen]
+		reviewTail = nil
+		if recordErr := a.recordRequestTaskContext(messages, history); recordErr != nil {
 			return "", updatedMessages, recordErr
 		}
-		messages = requestMessages
+		messages = history
 		updatedMessages = messages
 		var (
 			message    AssistantMessage
@@ -553,11 +559,11 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			if message.Content != nil && strings.TrimSpace(finalContent) != "" {
 				var reviewErr error
 				if state.canAcceptFollowUp() {
-					var text string
+					var fileFailure, reviewFeedback string
 					if outputErr := a.checkRequestedOutputFiles(explorationCtx); outputErr != nil {
-						text = "交付文件检查未通过，任务尚未完成：" + outputErr.Error()
+						fileFailure = "交付文件检查未通过，任务尚未完成：" + outputErr.Error()
 					} else {
-						text, reviewErr = a.reviewDelivery(explorationCtx, finalContent)
+						reviewFeedback, reviewErr = a.reviewDelivery(explorationCtx, finalContent)
 					}
 					if err := ctx.Err(); err != nil {
 						return "", updatedMessages, err
@@ -566,25 +572,32 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 						state.emit(itemID, "message.completed", "commentary", finalContent)
 						return a.finishStageCheckpoint(ctx, updatedMessages, a.stageBoundaryReason(iteration+1, explorationCtx), actualIterations)
 					}
-					if text != "" {
+					if fileFailure != "" || reviewFeedback != "" {
 						state.emit(itemID, "message.completed", "commentary", finalContent)
-						updatedMessages, err = a.appendContinuation(updatedMessages, text)
-						messages = updatedMessages
-						if err != nil {
-							return "", updatedMessages, err
+						stopReply, progress := fileFailure, fileFailure
+						if reviewFeedback != "" {
+							reviewTail = []map[string]any{{"role": "developer", "content": reviewFeedback}}
+							stopReply = "已达到本轮执行上限，部分任务要求尚未确认完成。"
+							progress = "正在补充核验交付结果…"
+						} else {
+							updatedMessages, err = a.appendContinuation(updatedMessages, fileFailure)
+							if err != nil {
+								return "", updatedMessages, err
+							}
 						}
+						messages = updatedMessages
 						if reason := a.stageBoundaryReason(iteration+1, explorationCtx); reason != "" {
 							return a.finishStageCheckpoint(ctx, updatedMessages, reason, actualIterations)
 						}
 						if iteration+1 >= maxIterations {
 							setTurnStop(ctx, turn.BudgetLimited, "max_iterations")
-							return text, updatedMessages, nil
+							return stopReply, updatedMessages, nil
 						}
 						if state.reviewFailures >= a.stageConfig.RepeatedFailureLimit {
 							setTurnStop(ctx, turn.BudgetLimited, "delivery_review_limit")
-							return text, updatedMessages, nil
+							return stopReply, updatedMessages, nil
 						}
-						a.writeProgress(text)
+						a.writeProgress(progress)
 						continue
 					}
 				}

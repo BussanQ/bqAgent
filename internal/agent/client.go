@@ -211,6 +211,7 @@ type chatCompletionStreamRequest struct {
 	ToolChoice      string             `json:"tool_choice,omitempty"`
 	Stream          bool               `json:"stream"`
 	StreamOptions   map[string]any     `json:"stream_options,omitempty"`
+	ResponseFormat  map[string]any     `json:"response_format,omitempty"`
 	ReasoningEffort ReasoningEffort    `json:"reasoning_effort,omitempty"`
 	PromptCacheKey  string             `json:"prompt_cache_key,omitempty"`
 }
@@ -499,6 +500,7 @@ func (c *Client) createChatCompletionStream(ctx context.Context, model string, m
 		ToolChoice:      requestToolChoice(options),
 		Stream:          true,
 		StreamOptions:   map[string]any{"include_usage": true},
+		ResponseFormat:  options.ResponseFormat,
 		ReasoningEffort: options.ReasoningEffort,
 		ServiceTier:     options.ServiceTier,
 		PromptCacheKey:  openAIPromptCacheKey(options.PromptCache),

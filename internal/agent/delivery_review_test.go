@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -27,9 +29,11 @@ func TestDeliveryReviewRepairsUnsupportedDecision(t *testing.T) {
 		{Content: `{"checks":[{"id":1,"pass":true,"basis":"80 >= 60","evidence":"甲,80"},{"id":2,"pass":true,"basis":"50 < 60","evidence":"乙,50"}]}`},
 	}}
 	var finals []string
-	app := NewWithOptions(client, "test", Options{Stream: true, Functions: map[string]tools.Function{
+	var progress, events strings.Builder
+	app := NewWithOptions(client, "test", Options{Stream: true, ProgressWriter: &progress, Functions: map[string]tools.Function{
 		"read_file": func(context.Context, map[string]any) (string, error) { return "甲,80\n乙,50", nil },
 	}, MessageSink: func(event turn.Event) {
+		events.WriteString(event.Text)
 		if event.Phase == "final_answer" {
 			finals = append(finals, event.Text)
 		}
@@ -62,8 +66,11 @@ func TestDeliveryReviewRepairsUnsupportedDecision(t *testing.T) {
 	if !strings.Contains(buildSummaryInput(client.messages[3]), "乙低于及格线") || strings.Contains(buildSummaryInput(client.messages[4]), rejected) {
 		t.Fatal("gap did not reach the repair turn or previous draft leaked into fresh evidence")
 	}
-	if strings.Contains(buildSummaryInput(result.Messages), `"checks"`) {
-		t.Fatal("private review JSON entered the conversation")
+	visible := progress.String() + events.String() + buildSummaryInput(result.Messages)
+	for _, private := range []string{`"checks"`, "乙低于及格线", "交付语义检查未通过"} {
+		if strings.Contains(visible, private) {
+			t.Fatalf("private review leaked: %q", private)
+		}
 	}
 }
 
@@ -116,8 +123,11 @@ func TestDeliveryReviewBudgetDoesNotPublishUnsupportedAnswer(t *testing.T) {
 	}}
 	app := NewWithOptions(client, "test", Options{})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 核对安全性\n- 说明成本依据"}}, 1)
-	if err != nil || result.Outcome.Status != turn.BudgetLimited || !strings.Contains(result.Reply, "核对安全性") || !strings.Contains(result.Reply, "说明成本依据") {
+	if err != nil || result.Outcome.Status != turn.BudgetLimited || result.Outcome.Reason != "max_iterations" || !strings.Contains(result.Reply, "尚未确认完成") || strings.Contains(result.Reply, "全部达标") {
 		t.Fatalf("outcome=%+v reply=%q err=%v", result.Outcome, result.Reply, err)
+	}
+	if strings.Contains(result.Reply+buildSummaryInput(result.Messages), "未说明核算成本的依据") {
+		t.Fatal("private review exposed at iteration limit")
 	}
 }
 
@@ -174,6 +184,9 @@ func TestDeliveryReviewRepeatedFailureIsBounded(t *testing.T) {
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "请逐项审核方案并说明依据"}}, 10)
 	if err != nil || result.Outcome.Status != turn.BudgetLimited || result.Outcome.Reason != "delivery_review_limit" || len(client.messages) != 4 {
 		t.Fatalf("outcome=%+v requests=%d err=%v", result.Outcome, len(client.messages), err)
+	}
+	if strings.Contains(result.Reply+buildSummaryInput(result.Messages), "缺少决策依据") {
+		t.Fatal("private review exposed at review limit")
 	}
 }
 
@@ -278,7 +291,12 @@ func TestDeliveryReviewFailureDoesNotRepeatExecution(t *testing.T) {
 		{"provider failure", nil, errors.New("private error detail"), "服务调用失败"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := &stubClient{responses: append([]AssistantMessage{{Content: draft}}, tc.reviews...), optionErrors: []error{tc.serviceErr}}
+			client := &reviewStreamClient{stubClient: stubClient{responses: append([]AssistantMessage{{Content: draft}}, tc.reviews...)}}
+			if tc.serviceErr != nil {
+				client.review = func(context.Context, func(string)) (AssistantMessage, error) {
+					return AssistantMessage{}, tc.serviceErr
+				}
+			}
 			var progress strings.Builder
 			app := NewWithOptions(client, "test", Options{Stream: true, ProgressWriter: &progress, Stage: StageConfig{RepeatedFailureLimit: 1}})
 			result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 5)
@@ -318,13 +336,15 @@ func TestDeliveryReviewContextLimitDoesNotCountAsDeliveryFailure(t *testing.T) {
 func TestDeliveryReviewOutageDoesNotRepeatFinishedAction(t *testing.T) {
 	write := investigationTestCall("write_file", map[string]any{"path": "report.txt", "content": "checked"})
 	write.ID = "save"
-	client := &stubClient{
-		responses: []AssistantMessage{
+	client := &reviewStreamClient{
+		stubClient: stubClient{responses: []AssistantMessage{
 			{ToolCalls: []ToolCall{write}}, {Content: "已保存报告"},
 			// A retry of the execution loop would repeat this action.
 			{ToolCalls: []ToolCall{write}},
+		}},
+		review: func(context.Context, func(string)) (AssistantMessage, error) {
+			return AssistantMessage{}, errors.New("review unavailable")
 		},
-		optionErrors: []error{errors.New("review unavailable")},
 	}
 	writes := 0
 	app := NewWithOptions(client, "test", Options{Stream: true, Functions: map[string]tools.Function{
@@ -339,23 +359,113 @@ func TestDeliveryReviewOutageDoesNotRepeatFinishedAction(t *testing.T) {
 	}
 }
 
-type cancelDuringReviewClient struct {
+type reviewStreamClient struct {
 	stubClient
-	cancel context.CancelFunc
+	review func(context.Context, func(string)) (AssistantMessage, error)
 }
 
-func (c *cancelDuringReviewClient) CreateChatCompletionWithOptions(ctx context.Context, model string, messages []map[string]any, defs []tools.Definition, opts ChatCompletionOptions) (AssistantMessage, error) {
-	if opts.DisableTools {
-		c.cancel()
-		return AssistantMessage{}, ctx.Err()
+func (c *reviewStreamClient) CreateChatCompletionStreamWithOptions(ctx context.Context, model string, messages []map[string]any, defs []tools.Definition, opts ChatCompletionOptions, onChunk func(string)) (AssistantMessage, error) {
+	if opts.DisableTools && c.review != nil {
+		c.options = append(c.options, opts)
+		return c.review(ctx, onChunk)
 	}
-	return c.stubClient.CreateChatCompletionWithOptions(ctx, model, messages, defs, opts)
+	return c.stubClient.CreateChatCompletionStreamWithOptions(ctx, model, messages, defs, opts, onChunk)
+}
+
+func TestDeliveryReviewAggregatesPrivateStream(t *testing.T) {
+	const draft = "中文标题\n\n第一段\n\n第二段"
+	var attempts int
+	client := &reviewStreamClient{
+		stubClient: stubClient{responses: []AssistantMessage{{Content: draft}}},
+		review: func(ctx context.Context, onChunk func(string)) (AssistantMessage, error) {
+			attempts++
+			if attempts == 1 {
+				onChunk("malformed-private")
+				return AssistantMessage{}, nil
+			}
+			onChunk("aborted-private")
+			ctx.Value(streamRetryObserverKey{}).(func())()
+			onChunk(`{"che`)
+			onChunk(`cks":[{"id":1,"pass":true,"basis":"private","source":"draft","evidence":"中文标题"},`)
+			onChunk(`{"id":2,"pass":true,"basis":"private","source":"draft","evidence":"第一段 第二段"}]}`)
+			return AssistantMessage{}, nil
+		},
+	}
+	var progress, tokens strings.Builder
+	app := NewWithOptions(client, "test", Options{Stream: false, ProgressWriter: &progress, TokenSink: &tokens})
+	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 2)
+	if err != nil || attempts != 2 || result.Reply != draft || result.Outcome.Notice != "" || result.Outcome.Status != turn.Completed {
+		t.Fatalf("attempts=%d outcome=%+v reply=%q err=%v", attempts, result.Outcome, result.Reply, err)
+	}
+	visible := progress.String() + tokens.String() + buildSummaryInput(result.Messages)
+	if strings.Contains(visible, "private") || strings.Contains(visible, `{"che`) {
+		t.Fatal("review stream deltas escaped the internal buffer")
+	}
+}
+
+func TestDeliveryReviewPreservesAnswerMetrics(t *testing.T) {
+	const draft = "中文标题\n\n第一段\n\n第二段"
+	const review = `{"checks":[{"id":1,"pass":true,"basis":"内部核验","source":"draft","evidence":"中文标题"},{"id":2,"pass":true,"basis":"段落","source":"draft","evidence":"第一段 第二段"}]}`
+	client := &generationMetricsStub{
+		responses: []AssistantMessage{
+			{Content: draft, Usage: TokenUsage{PromptTokens: 100, CompletionTokens: 12}},
+			{Content: review, Usage: TokenUsage{PromptTokens: 200, CompletionTokens: 80}},
+		},
+		chunks: [][]string{{"中文标题", "\n\n第一段\n\n第二段"}, {review[:10], review[10:]}},
+	}
+	var events strings.Builder
+	app := NewWithOptions(client, "test", Options{Stream: true, MessageSink: func(event turn.Event) {
+		events.WriteString(event.Text)
+	}})
+	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 1)
+	if err != nil || result.Reply != draft || result.Outcome.Notice != "" || strings.Contains(events.String(), "内部核验") || strings.Contains(events.String(), "checks") {
+		t.Fatalf("reply=%q events=%q notice=%q err=%v", result.Reply, events.String(), result.Outcome.Notice, err)
+	}
+	metrics := result.Generation
+	if !metrics.Available || metrics.CompletionTokens != 12 || metrics.CacheMetrics.InputTokens != 300 {
+		t.Fatalf("expected answer metrics and usage from both calls, got %+v", metrics)
+	}
+}
+
+func TestDeliveryReviewStreamRequestJSONMode(t *testing.T) {
+	var calls int
+	httpClient := &http.Client{Transport: tokenCountRoundTripper(func(req *http.Request) *http.Response {
+		calls++
+		var body chatCompletionStreamRequest
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if !body.Stream || body.ResponseFormat["type"] != "json_object" || body.ToolChoice != "none" || len(body.Tools) != 0 {
+			t.Errorf("unexpected review request: %+v", body)
+		}
+		const sse = `data: {"choices":[{"delta":{"content":"{\"checks\":["}}]}
+
+data: {"choices":[{"delta":{"content":"{\"id\":1,\"pass\":false,\"gap\":\"内部缺项\"}]}"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}
+	})}
+	app := NewWithOptions(NewClient("test", "https://review.invalid/v1", httpClient), "test", Options{})
+	ctx := context.WithValue(context.Background(), runStateKey{}, &runState{latestUser: "请逐项审核"})
+	gap, err := app.reviewDelivery(ctx, "候选答案")
+	if err != nil || calls != 1 || !strings.Contains(gap, "内部缺项") {
+		t.Fatalf("calls=%d gap=%q err=%v", calls, gap, err)
+	}
 }
 
 func TestDeliveryReviewCancellationInterruptsTurn(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	client := &cancelDuringReviewClient{stubClient: stubClient{responses: []AssistantMessage{{Content: "候选答案"}}}, cancel: cancel}
+	client := &reviewStreamClient{
+		stubClient: stubClient{responses: []AssistantMessage{{Content: "候选答案"}}},
+		review: func(ctx context.Context, onChunk func(string)) (AssistantMessage, error) {
+			onChunk(`{"checks":[`)
+			cancel()
+			return AssistantMessage{}, ctx.Err()
+		},
+	}
 	app := NewWithOptions(client, "test", Options{})
 	result, err := app.RunTurn(ctx, []map[string]any{{"role": "user", "content": "请逐项核对"}}, 5)
 	if !errors.Is(err, context.Canceled) || result.Outcome.Status != turn.Interrupted || result.Reply != "" || len(client.messages) != 1 {
