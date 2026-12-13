@@ -25,6 +25,7 @@ import (
 	"bqagent/internal/session"
 	"bqagent/internal/tools"
 	"bqagent/internal/turn"
+	"bqagent/internal/version"
 	"bqagent/internal/workspace"
 )
 
@@ -1558,5 +1559,20 @@ func TestFinishConversationTurnBoundsOnlyWhenRequested(t *testing.T) {
 	external := build()
 	if err := service.finishConversationTurn(external, turn.Outcome{Status: turn.Completed}, true); err != nil || len(external.Messages) == 0 || (len(external.Messages) > 1 && external.Messages[1]["content"] == huge) {
 		t.Fatalf("external/shortcut history must still be bounded, err=%v", err)
+	}
+}
+
+func TestStatusReportsBuildVersion(t *testing.T) {
+	h := handler{service: &Service{}}
+	response := httptest.NewRecorder()
+	h.handleStatus(response, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	var got struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || got.Version == "" || got.Version != version.String() {
+		t.Fatalf("status %d: %s", response.Code, response.Body.String())
 	}
 }

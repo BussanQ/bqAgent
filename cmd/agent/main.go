@@ -21,10 +21,12 @@ import (
 	"bqagent/internal/subagent"
 	apptrace "bqagent/internal/trace"
 	"bqagent/internal/turn"
+	"bqagent/internal/version"
 	"bqagent/internal/workspace"
 )
 
 type cliOptions struct {
+	version         bool
 	acp             bool
 	doctor          bool
 	doctorActive    bool
@@ -79,6 +81,10 @@ func runWithDeps(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer,
 			}
 		}
 		return 1
+	}
+	if options.version {
+		fmt.Fprintln(stdout, "bqagent", version.String())
+		return 0
 	}
 	if options.acp {
 		return runACP(ctx, stdin, stdout, stderr, getenv)
@@ -222,6 +228,9 @@ func parseCLIWithHelp(args []string, helpOutput io.Writer) (cliOptions, []string
 
 	var options cliOptions
 	var daemon bool
+	for _, name := range []string{"v", "V", "version"} {
+		fs.BoolVar(&options.version, name, false, "显示构建版本并退出")
+	}
 	fs.BoolVar(&options.acp, "acp", false, "serve ACP over stdin/stdout for native chat clients (tools run without approval prompts)")
 	fs.BoolVar(&options.doctor, "doctor", false, "inspect local readiness without starting a conversation")
 	fs.BoolVar(&options.doctorActive, "doctor-active", false, "perform bounded storage, ACP and MCP probes (requires --doctor)")
@@ -245,6 +254,9 @@ func parseCLIWithHelp(args []string, helpOutput io.Writer) (cliOptions, []string
 			printCLIHelp(helpOutput, fs)
 		}
 		return cliOptions{}, nil, err
+	}
+	if options.version {
+		return options, fs.Args(), nil
 	}
 	var acpConflict string
 	fs.Visit(func(option *flag.Flag) {

@@ -25,6 +25,14 @@ func printCLIHelp(output io.Writer, flags *flag.FlagSet) {
 		if strings.HasPrefix(option.Usage, "internal ") {
 			return
 		}
+		switch option.Name {
+		case "v", "V":
+			return
+		case "version":
+			fmt.Fprintln(output, "  -v, -V, --version")
+			fmt.Fprintln(output, "      "+option.Usage)
+			return
+		}
 		prefix := "--"
 		if len(option.Name) == 1 {
 			prefix = "-"

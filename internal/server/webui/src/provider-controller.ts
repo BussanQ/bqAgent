@@ -21,6 +21,12 @@ export function createProviderController(api: APIClient, deps: ProviderDependenc
   const modelSelect = byId<WaSelect>("model-select");
   const providerSettingsTrigger = byId<HTMLButtonElement>("provider-settings-trigger");
   const providerSettingsBackdrop = byId<HTMLDivElement>("provider-settings-backdrop");
+  const providersButton = byId<HTMLButtonElement>("settings-providers-button");
+  const aboutButton = byId<HTMLButtonElement>("settings-about-button");
+  const providersPage = byId<HTMLDivElement>("settings-providers");
+  const providerActions = byId<HTMLDivElement>("settings-provider-actions");
+  const aboutPage = byId<HTMLElement>("settings-about");
+  const versionLabel = byId<HTMLElement>("settings-version");
   const providerSettingsClose = byId<HTMLButtonElement>("provider-settings-close");
   const providerSettingsCancel = byId<HTMLButtonElement>("provider-settings-cancel");
   const providerSettingsSave = byId<HTMLButtonElement>("provider-settings-save");
@@ -297,9 +303,18 @@ export function createProviderController(api: APIClient, deps: ProviderDependenc
     editProvider(index);
   }
 
+  function showAbout(about: boolean): void {
+    aboutPage.hidden = !about;
+    providersPage.hidden = about;
+    providerActions.hidden = about;
+    providersButton.setAttribute("aria-pressed", String(!about));
+    aboutButton.setAttribute("aria-pressed", String(about));
+  }
+
   async function openProviderSettings(): Promise<void> {
     await loadProviderSettings();
     renderProviderSettingsList();
+    showAbout(false);
     providerSettingsBackdrop.hidden = false;
     providerNameInput.focus();
   }
@@ -385,6 +400,18 @@ export function createProviderController(api: APIClient, deps: ProviderDependenc
       deps.statusEl.textContent = errorMessage(error);
       deps.statusEl.classList.add("error");
     });
+  }, { signal: lifetime.signal });
+  providersButton.addEventListener("click", () => showAbout(false), { signal: lifetime.signal });
+  aboutButton.addEventListener("click", async () => {
+    if (!aboutPage.hidden) return;
+    showAbout(true);
+    versionLabel.textContent = "读取中…";
+    try {
+      const status = await requests.json<StatusResponse>("/api/v1/status", { cache: "no-store" });
+      versionLabel.textContent = status.version || "未提供版本号";
+    } catch (error) {
+      if (!isCancellation(error)) versionLabel.textContent = "暂时无法读取";
+    }
   }, { signal: lifetime.signal });
   providerSettingsClose.addEventListener("click", closeProviderSettings, { signal: lifetime.signal });
   providerSettingsCancel.addEventListener("click", closeProviderSettings, { signal: lifetime.signal });

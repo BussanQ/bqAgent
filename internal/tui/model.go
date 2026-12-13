@@ -16,6 +16,7 @@ import (
 	"bqagent/internal/mcp"
 	"bqagent/internal/modelcatalog"
 	"bqagent/internal/turn"
+	"bqagent/internal/version"
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
@@ -1668,7 +1669,7 @@ func (model Model) startupNotice() (string, string) {
 func (model Model) startupLines() []string {
 	first, second := model.startupNotice()
 	return []string{
-		model.styles.accent.Render("bqAgent") + "  Harness",
+		model.styles.accent.Render("bqAgent") + "  Harness " + model.styles.dim.Render(version.String()),
 		model.styles.dim.Render(first + second),
 	}
 }

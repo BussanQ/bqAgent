@@ -43,6 +43,8 @@ make build
 
 `make build` 会根据 `internal/server/webui/package-lock.json` 安装前端依赖，执行 TypeScript 严格检查和 Vite 生产构建，再把 `internal/server/webui/dist` 嵌入 Go 可执行文件。`dist` 和 `node_modules` 不提交到仓库；最终运行和分发仍只需要一个 `bqagent` 文件，不依赖 Node.js、Vite、CDN 或磁盘静态文件。Linux amd64 和 Windows amd64 分别使用 `make build-amd`、`make build-windows`。
 
+运行 `bqagent -v`、`bqagent -V` 或 `bqagent --version` 查看版本，命令输出后立即退出。TUI 首行的 `Harness` 旁和 WebUI 的「设置 → 关于」显示同一版本。项目构建脚本按北京时间的构建日期和 Git 短提交号生成版本，例如 `v20261213-e7038c0`。缺少 Git 信息时，提交号显示为 `unknown`。如果绕过构建脚本直接执行 `go build`，则使用 Go 内嵌的提交日期和提交号，缺少这些信息时显示 `dev`。
+
 仅开发 WebUI 时，可在 `internal/server/webui` 中运行 `npm run dev`；Vite 会把 `/api` 代理到 `http://127.0.0.1:8080`。全新检出后不要直接运行原始 `go build`，应先执行 `make webui-build` 或直接使用上述 Makefile 构建目标。
 
 ## 外部应用集成

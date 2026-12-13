@@ -39,6 +39,8 @@ make build
 
 `make build` installs the locked frontend dependencies from `internal/server/webui/package-lock.json`, runs strict TypeScript checking and the Vite production build, and then embeds `internal/server/webui/dist` into the Go executable. `dist` and `node_modules` are not committed. Runtime distribution still consists of one `bqagent` binary and does not require Node.js, Vite, a CDN, or static files on disk. Use `make build-amd` for Linux amd64 and `make build-windows` for Windows amd64.
 
+Run `bqagent -v`, `bqagent -V`, or `bqagent --version` to print the version and exit. The same version appears next to `Harness` in the TUI and under **Settings → About** in the WebUI. The build scripts combine the build date (UTC+8) and the short Git commit ID, for example `v20261213-e7038c0`. The ID is `unknown` when Git metadata is unavailable. A direct `go build` uses the embedded commit date and ID, or `dev` if Go has no VCS metadata.
+
 For WebUI-only development, run `npm run dev` in `internal/server/webui`; Vite proxies `/api` to `http://127.0.0.1:8080`. On a fresh checkout, do not invoke the raw `go build` command before generating the WebUI. Run `make webui-build` first or use one of the Makefile build targets above.
 
 ## External application integrations

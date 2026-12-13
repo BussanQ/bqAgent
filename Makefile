@@ -1,5 +1,7 @@
 .PHONY: webui-deps webui-build webui-verify build build-amd build-windows test eval eval-all clean
 
+BUILD_LDFLAGS = -s -w -X bqagent/internal/version.build=$(shell sh scripts/build-version.sh)
+
 WEBUI_DIR := internal/server/webui
 WEBUI_DEPS_STAMP := $(WEBUI_DIR)/node_modules/.package-lock.json
 
@@ -17,13 +19,13 @@ webui-verify:
 	./scripts/check-webui-dist.sh
 
 build: webui-build webui-verify
-	go build -trimpath -ldflags '-s -w' -o bqagent ./cmd/agent
+	go build -trimpath -ldflags '$(BUILD_LDFLAGS)' -o bqagent ./cmd/agent
 
 build-amd: webui-build webui-verify
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o bqagent ./cmd/agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '$(BUILD_LDFLAGS)' -o bqagent ./cmd/agent
 
 build-windows: webui-build webui-verify
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o bqagent.exe ./cmd/agent
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '$(BUILD_LDFLAGS)' -o bqagent.exe ./cmd/agent
 
 test:
 	go test ./...

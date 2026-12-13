@@ -1,40 +1,34 @@
-# GitHub Release 自动发布
+# GitHub Release 发布指南
 
-工作流：`.github/workflows/release.yml`。
+在 GitHub 的 **Actions → Release → Run workflow** 选择要发布的分支。默认发布预览版，取消 `prerelease` 后发布正式版。当前[发布工作流](../.github/workflows/release.yml)由手动触发，使用内置 `GITHUB_TOKEN`，发布任务需要 `contents: write` 权限。
 
-## 触发方式
+## 版本号
 
-- 每隔 3 天（每月 1、4、7…日）北京时间 **09:00**（UTC 01:00）从默认分支发布预览版，日期间隔按自然月重置。GitHub 定时任务可能延迟；无代码变化也会生成新版本。
-- 在 GitHub 的 **Actions → Release → Run workflow** 手动触发，可以选择分支。默认发布预览版；取消 `prerelease` 后发布正式 Release。
-- 首次 Release 名称为 **bqAgent v0.0.1**，Git 标签为 `v0.0.1`。后续取已有 `v主版本.次版本.补丁版本` 标签中的最大版本，递增补丁号，例如 `v0.0.2`、`v0.0.3`。预览版和正式版共用递增序列；旧的 `build-*` 标签不参与计算。已有草稿 Release 的版本也会计入，避免上传失败后重用版本号。
+本地构建和 GitHub Release 使用 `vYYYYMMDD-短提交号`。例如，北京时间 2026 年 12 月 13 日构建提交 `e7038c0`，版本号为 `v20261213-e7038c0`。Git 短提交号至少 7 位，遇到前缀冲突时 Git 会自动延长。
 
-将这些文件提交并推送到 GitHub 默认分支后，定时任务才会生效。仓库需要启用 GitHub Actions，并允许工作流使用 `contents: write` 权限。使用内置 `GITHUB_TOKEN`，无需另建个人访问令牌。
+工作流在打包前运行一次 `sh scripts/build-version.sh`。Git 标签、Release 标题、六个平台的压缩包和可执行文件共用这次生成的版本号，跨过午夜也保持一致。运行 `bqagent -v`、`bqagent -V` 或 `bqagent --version` 可查询版本，TUI 首行和 WebUI 的「设置 → 关于」也会显示它。
+
+同一天发布同一个提交会得到相同的版本号。预览版和正式版共用同一标签。已有同名标签、草稿或已发布的 Release 时，工作流会停止并保留已有内容。要将同一版本的预览版转为正式版，可在 GitHub 上编辑该 Release，取消预览标记。缺少 Git 提交信息时不能发布。
 
 ## 发布内容
 
-先使用 Node.js 24 构建 WebUI，再使用 `go.mod` 指定的 Go 版本编译并嵌入前端。提供 Linux、macOS（文件名为 darwin）、Windows 的 amd64 和 arm64 共六个压缩包；Windows 为 zip，其余为 tar.gz。每个包包含可执行文件及中英文 README，Release 另附 `SHA256SUMS`。
+工作流先构建 WebUI，再用 Go 编译内嵌前端的可执行文件。Linux、macOS（文件名为 `darwin`）、Windows 各有 amd64 和 arm64 两种架构。Windows 使用 zip，其余使用 tar.gz，例如 `bqagent_v20261213-e7038c0_linux_amd64.tar.gz`。
 
-构建全部成功后创建草稿 Release，上传全部附件，再公开发布。上传失败时草稿保留供检查，工作流失败；可删除该草稿，或确认附件后手动处理。重跑会生成新的标签。
+每个压缩包包含可执行文件和中英文 README。工作流会先创建草稿，上传六个压缩包和 `SHA256SUMS`，最后公开发布。上传失败时草稿保留供检查。
 
-定时版本标为 prerelease；手动取消预览版选项可发布正式版。版本号自动递增补丁号，不自动递增主版本或次版本，也不自动清理历史版本。
+## 本地验证
 
-## 修改时间与本地验证
-
-编辑工作流中的 `cron: '0 1 */3 * *'` 调整时间（`*/3` 表示每月按 3 天间隔的日期，月份切换时重新从 1 日开始）。GitHub cron 使用 UTC，北京时间减 8 小时即为 UTC。公开仓库长时间没有活动时，GitHub 可能禁用定时工作流，需要重新启用。
-
-仅验证打包逻辑（不联网、不编译项目）：
+使用 Go、POSIX Shell、tar、zip、unzip 和 shasum 运行定向测试。测试在临时目录中用模拟编译器检查版本注入、目标平台、归档内容、校验和及错误处理。
 
 ```sh
-python3 -m unittest discover -s scripts -p 'test_release.py' -v
+go test ./internal/version -run '^(TestBuildVersionScript|TestVCSVersionUsesCommitInUTCPlusEight|TestReleaseArchives|TestReleaseFailures)$' -count=1
 ```
 
-测试替换 Go 编译器，实际执行六个平台的归档与校验和生成，并检查编译失败、非法标签和已有输出目录的处理。这不代表真实跨平台构建已验证；完整构建和 GitHub 发布需在 Actions 中验证。
-
-本地完整打包需要安装 Go、Node.js、npm、zip、tar 和 shasum，并允许下载依赖：
+本地完整打包还需要 Git、Node.js 24 和 npm。请在仓库根目录执行以下命令。
 
 ```sh
 make webui-build webui-verify
-RELEASE_TAG=build-local sh scripts/build-release.sh
+RELEASE_TAG="$(sh scripts/build-version.sh)" sh scripts/build-release.sh
 ```
 
-输出目录为 `release/`；如果目录已存在，脚本会拒绝执行，避免混入旧附件。
+输出目录为 `release/`。如果目录已存在，脚本会拒绝执行，避免混入旧附件。

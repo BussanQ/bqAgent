@@ -17,6 +17,7 @@ import (
 	"bqagent/internal/globalconfig"
 	"bqagent/internal/session"
 	"bqagent/internal/turn"
+	"bqagent/internal/version"
 )
 
 const (
@@ -60,8 +61,9 @@ type acpPermissionResponseRequest struct {
 }
 
 type statusResponse struct {
-	Status string         `json:"status"`
-	LLM    RuntimeLLMInfo `json:"llm"`
+	Version string         `json:"version"`
+	Status  string         `json:"status"`
+	LLM     RuntimeLLMInfo `json:"llm"`
 }
 
 func NewHandler(options HandlerOptions) http.Handler {
@@ -200,7 +202,7 @@ func (handler *handler) handleStatus(writer http.ResponseWriter, request *http.R
 		return
 	}
 	sessionID := request.URL.Query().Get("session_id")
-	writeJSON(writer, http.StatusOK, statusResponse{Status: "ok", LLM: service.RuntimeLLMInfoForSession(sessionID)})
+	writeJSON(writer, http.StatusOK, statusResponse{Status: "ok", Version: version.String(), LLM: service.RuntimeLLMInfoForSession(sessionID)})
 }
 
 func (handler *handler) handleChat(writer http.ResponseWriter, request *http.Request) {

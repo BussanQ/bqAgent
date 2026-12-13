@@ -828,7 +828,54 @@
   .provider-settings-header { border-bottom: 1px solid var(--line); }
   .provider-settings-heading { min-width: 0; flex: 1 1 auto; }
   .provider-settings-heading strong { display: block; font-size: 15px; letter-spacing: -.01em; }
-  .provider-settings-heading span { display: block; margin-top: 3px; color: var(--text-muted); font-size: var(--font-small); line-height: 1.45; }
+  .settings-pages {
+    display: flex;
+    padding: 3px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface-subtle);
+  }
+  .settings-pages button {
+    padding: 6px 11px;
+    border: 0;
+    border-radius: 7px;
+    color: var(--text-muted);
+    background: transparent;
+    font: inherit;
+    font-size: var(--font-small);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .settings-pages button:hover { color: var(--text); }
+  .settings-pages button[aria-pressed="true"] { color: var(--signal); background: var(--surface-active); font-weight: 600; }
+  .provider-settings-body[hidden], .provider-settings-footer[hidden] { display: none; }
+  #settings-about:not([hidden]) {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: safe center;
+    overflow: auto;
+    padding: 24px;
+  }
+  #settings-about img { flex: none; border-radius: 18px; box-shadow: var(--shadow); }
+  #settings-about h2 { margin: 16px 0 4px; font-size: 24px; letter-spacing: -.035em; }
+  #settings-about p { margin: 0; font-size: var(--font-ui); color: var(--text-muted); }
+  .settings-version {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    gap: 8px 14px;
+    margin-top: 24px;
+    padding: 10px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--surface-subtle);
+    color: var(--text-soft);
+    font-size: var(--font-small);
+  }
+  .settings-version code { color: var(--signal); font-size: 13px; user-select: all; }
   .provider-settings-body {
     min-height: 0;
     flex: 1 1 auto;

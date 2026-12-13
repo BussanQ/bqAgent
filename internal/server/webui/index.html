@@ -302,7 +302,7 @@
           <span data-compact hidden></span><ul data-categories hidden></ul>
         </div>
       </details>
-      <button class="global-settings" id="provider-settings-trigger" type="button" title="模型 Provider 设置" aria-label="打开模型 Provider 设置">
+      <button class="global-settings" id="provider-settings-trigger" type="button" title="设置" aria-label="打开设置">
         <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-settings"></use></svg>
         <span>设置</span>
       </button>
@@ -344,14 +344,23 @@
     <section class="provider-settings" role="dialog" aria-modal="true" aria-labelledby="provider-settings-title">
       <div class="provider-settings-header">
         <div class="provider-settings-heading">
-          <strong id="provider-settings-title">模型 Provider</strong>
-          <span>管理 API 连接、可用模型，以及当前默认模型。</span>
+          <strong id="provider-settings-title">设置</strong>
         </div>
-        <button class="ui-btn ui-btn-ghost ui-btn-icon" id="provider-settings-close" type="button" aria-label="关闭 Provider 设置">
+        <div class="settings-pages" role="group" aria-label="设置页面">
+          <button id="settings-providers-button" type="button" aria-controls="settings-providers" aria-pressed="true">模型 Provider</button>
+          <button id="settings-about-button" type="button" aria-controls="settings-about" aria-pressed="false">关于</button>
+        </div>
+        <button class="ui-btn ui-btn-ghost ui-btn-icon" id="provider-settings-close" type="button" aria-label="关闭设置">
           <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg>
         </button>
       </div>
-      <div class="provider-settings-body">
+      <section id="settings-about" aria-labelledby="settings-about-button" hidden>
+        <img src="/favicon.svg" width="72" height="72" alt="" />
+        <h2>bqagent</h2>
+        <p>本地多智能体助手</p>
+        <div class="settings-version">当前版本 <code id="settings-version" aria-live="polite"></code></div>
+      </section>
+      <div class="provider-settings-body" id="settings-providers">
         <aside class="provider-settings-nav">
           <div class="provider-settings-nav-head">
             <span>已配置</span>
@@ -428,7 +437,7 @@
           <p class="provider-settings-note" id="provider-local-notice">API Key 使用本机随机主密钥、随机盐及 AES-256-GCM 加密后保存到 ~/.agent/config.json，页面不会读取已保存的 Key。</p>
         </div>
       </div>
-      <div class="provider-settings-footer">
+      <div class="provider-settings-footer" id="settings-provider-actions">
         <button class="ui-btn ui-btn-danger" type="button" id="provider-settings-delete">
           <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-trash-2"></use></svg>
           <span>删除</span>

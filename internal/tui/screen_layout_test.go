@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"bqagent/internal/version"
+
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -139,7 +141,7 @@ func TestStartupArtSharesTopLeftWithBanner(t *testing.T) {
 	model = updated.(Model)
 	rows := strings.Split(model.View().Content, "\n")
 	want := []string{
-		"  ▄▄▄█▄▄▄    bqAgent  Harness",
+		"  ▄▄▄█▄▄▄    bqAgent  Harness " + version.String(),
 		" █▀ ▄ ▄ ▀█   Run 模式可修改文件或运行命令，",
 		"██  ▀ ▀  ██  请留意工具摘要与工作区边界。",
 		" ▀▀█▀▀▀█▀▀   / 命令   @ 文件   Esc 中断",

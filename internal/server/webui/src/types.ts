@@ -45,6 +45,7 @@ export interface RuntimeLLMInfo {
 }
 
 export interface StatusResponse {
+  version?: string;
   status: string;
   llm: RuntimeLLMInfo;
 }

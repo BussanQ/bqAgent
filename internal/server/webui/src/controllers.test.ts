@@ -158,3 +158,31 @@ it("renders background MCP connecting status", () => {
     checks: [{ id: "search", group: "mcp", state: "connecting", source: "runtime", checked_at: "2026-10-13T00:00:00Z", required: false }] });
   expect(container.querySelector(".doctor-badge")?.textContent).toBe("连接中");
 });
+
+it("shows the running version in Settings About without changing the provider draft", async () => {
+  const transport = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/v1/status") return Response.json({ version: "v20261213-e7038c0" });
+    return Response.json({ active_provider: "", providers: [] });
+  });
+  const controller = createProviderController(new APIClient(transport), {
+    statusEl: document.getElementById("status") as HTMLDivElement, sessionId: "", busy: false,
+    workspaceScopedURL: url => url, setChatMode: () => {},
+  });
+  const about = document.getElementById("settings-about")!;
+  const version = document.getElementById("settings-version")!;
+  const providerName = document.getElementById("provider-name") as HTMLInputElement;
+  controller.providerSettingsTrigger.click();
+  await vi.waitFor(() => expect(controller.providerSettingsBackdrop.hidden).toBe(false));
+  expect(about.hidden).toBe(true);
+  providerName.value = "unsaved";
+  document.getElementById("settings-about-button")!.click();
+  await vi.waitFor(() => expect(version.textContent).toBe("v20261213-e7038c0"));
+  expect(about.hidden).toBe(false);
+  expect(document.getElementById("settings-providers")!.hidden).toBe(true);
+  expect(document.getElementById("settings-provider-actions")!.hidden).toBe(true);
+  document.getElementById("settings-providers-button")!.click();
+  expect(about.hidden).toBe(true);
+  expect(document.getElementById("settings-provider-actions")!.hidden).toBe(false);
+  expect(providerName.value).toBe("unsaved");
+  controller.dispose();
+});

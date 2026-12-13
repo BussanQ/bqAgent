@@ -49,8 +49,13 @@ func (model Model) startupBanner(rows []string, available int) []string {
 	dim := model.startupStyle("#A6AAB8", "#5C6070").Render
 	hints := key("/") + dim(" 命令   ") + key("@") + dim(" 文件   ") + key("Esc") + dim(" 中断")
 	text := []string{rows[0], dim(first), dim(second), hints}
-	for i, pixels := range model.startupRobot() {
-		text[i] = pixels + "  " + text[i]
+	robot := model.startupRobot()
+	gap := "  "
+	if ansi.StringWidth(robot[0])+len(gap)+ansi.StringWidth(text[0]) > model.contentWidth() {
+		gap = " "
+	}
+	for i, pixels := range robot {
+		text[i] = pixels + gap + text[i]
 		if ansi.StringWidth(text[i]) > model.contentWidth() {
 			return rows
 		}

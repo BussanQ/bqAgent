@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"bqagent/internal/version"
+
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -55,7 +57,12 @@ func TestStartupBannerResizesWithoutLosingModeNotice(t *testing.T) {
 					t.Fatalf("width %d: unexpected banner %q", width, rows[:4])
 				}
 				if visible {
-					if ansi.TruncateLeft(rows[1], 13, "")+ansi.TruncateLeft(rows[2], 13, "") != ansi.Strip(model.startup[1]) {
+					if !strings.HasSuffix(rows[0], "bqAgent  Harness "+version.String()) {
+						t.Fatalf("width %d: missing build version in %q", width, rows[0])
+					}
+					offset := strings.Index(rows[0], "bqAgent")
+					columns := ansi.StringWidth(rows[0][:offset])
+					if ansi.TruncateLeft(rows[1], columns, "")+ansi.TruncateLeft(rows[2], columns, "") != ansi.Strip(model.startup[1]) {
 						t.Fatalf("width %d: mode notice changed in %q", width, rows[:4])
 					}
 				} else if !strings.Contains(strings.Join(rows, ""), ansi.Strip(model.startup[1])) {

@@ -34,21 +34,28 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: internal/server/webui/package-lock.json
-      - name: Test release packaging
-        run: python3 -m unittest discover -s scripts -p 'test_release.py' -v
-      - name: Build embedded WebUI
-        run: make webui-build webui-verify
-      - name: Choose release version
+      - name: Determine release version
         id: version
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Include drafts so a failed upload does not reuse its reserved version.
+          tag=$(sh scripts/build-version.sh)
+          if [[ "$tag" == *-unknown ]]; then
+            echo "::error::Cannot determine the release commit."
+            exit 1
+          fi
+          # Check drafts too. A retry must never overwrite an earlier upload.
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > "$RUNNER_TEMP/release-tags"
-          git tag --list >> "$RUNNER_TEMP/release-tags"
-          tag=$(python3 scripts/release_version.py < "$RUNNER_TEMP/release-tags")
+          if git show-ref --verify --quiet "refs/tags/$tag" || grep -Fxq "$tag" "$RUNNER_TEMP/release-tags"; then
+            echo "::error::Version $tag already exists. Check the tag and any published or draft release."
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Test release version and packaging
+        run: go test ./internal/version -run '^(TestBuildVersionScript|TestVCSVersionUsesCommitInUTCPlusEight|TestReleaseArchives|TestReleaseFailures)$' -count=1
+      - name: Build embedded WebUI
+        run: make webui-build webui-verify
       - name: Build release archives
         env:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}

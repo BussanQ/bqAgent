@@ -5,6 +5,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"bqagent/internal/version"
 )
 
 func TestCLIHelpPrintsParametersWithoutStartingRuntime(t *testing.T) {
@@ -21,7 +23,7 @@ func TestCLIHelpPrintsParametersWithoutStartingRuntime(t *testing.T) {
 				t.Fatalf("exit=%d stderr=%q", code, stderr.String())
 			}
 			text := stdout.String()
-			for _, want := range []string{"用法:", "bqagent [选项] [任务描述]", "-h, --help", "--resume [sessionID]", "--background", "--server", "--acp", "-d", "--listen string", "127.0.0.1:8080", "--server-url", "http://127.0.0.1:8080", "--doctor", "--doctor-active", "--doctor-json", "--ilink-login", "--ilink-status", "示例:", "/help"} {
+			for _, want := range []string{"用法:", "bqagent [选项] [任务描述]", "-h, --help", "-v, -V, --version", "--resume [sessionID]", "--background", "--server", "--acp", "-d", "--listen string", "127.0.0.1:8080", "--server-url", "http://127.0.0.1:8080", "--doctor", "--doctor-active", "--doctor-json", "--ilink-login", "--ilink-status", "示例:", "/help"} {
 				if !strings.Contains(text, want) {
 					t.Errorf("help missing %q: %s", want, text)
 				}
@@ -53,6 +55,22 @@ func TestCLIHelpPreservesErrorsAndLiteralTaskArguments(t *testing.T) {
 		_, _, err := parseCLIWithHelp(args, &output)
 		if err != nil || output.Len() != 0 {
 			t.Fatalf("literal help treated as flag: args=%v output=%q err=%v", args, output.String(), err)
+		}
+	}
+}
+
+func TestCLIVersionExitsBeforeRuntime(t *testing.T) {
+	for _, args := range [][]string{{"-v"}, {"-V"}, {"--version"}, {"--resume", "-V"}} {
+		var stdout, stderr bytes.Buffer
+		code := runWithDeps(context.Background(), nil, &stdout, &stderr, args, nil, runDeps{})
+		if code != 0 || stderr.Len() != 0 || stdout.String() != "bqagent "+version.String()+"\n" {
+			t.Fatalf("args=%v exit=%d stdout=%q stderr=%q", args, code, stdout.String(), stderr.String())
+		}
+	}
+	for _, args := range [][]string{{"--", "-v"}, {"explain", "-V"}, {"--resume=--version"}} {
+		options, _, err := parseCLI(args)
+		if err != nil || options.version {
+			t.Fatalf("literal version treated as flag: args=%v err=%v", args, err)
 		}
 	}
 }
