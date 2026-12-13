@@ -2,6 +2,8 @@
 
 [English](./README.md) | 中文
 
+![bqagent 完整功能演示（80 秒）](./docs/images/bqagent-demo.svg)
+
 ![bqagent WebUI 界面](./docs/images/webui-overview.webp)
 
 > *"问题不在于你看到了什么，而在于你看见了什么。"* — 梭罗

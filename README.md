@@ -2,6 +2,8 @@
 
 [中文](./README_CN.md) | English
 
+![bqagent feature demo (80 seconds, in Chinese)](./docs/images/bqagent-demo.svg)
+
 ![bqagent WebUI](./docs/images/webui-overview.webp)
 
 > *"The question is not what you look at, but what you see."* — Henry David Thoreau
