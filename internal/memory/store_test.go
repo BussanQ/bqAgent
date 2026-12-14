@@ -1,9 +1,11 @@
 package memory
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStructuredMemorySearchConflictAndConfirmation(t *testing.T) {
@@ -95,5 +97,45 @@ func TestAddCreatesMemoryDirectoryOnFirstWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "entries.jsonl")); err != nil {
 		t.Fatalf("first memory write did not initialize the store: %v", err)
+	}
+}
+
+func TestEmptyIndexAndStaleUsage(t *testing.T) {
+	s := NewStore(t.TempDir())
+	s.touched = map[string]time.Time{"deleted": time.Now()}
+	if err := writeJSONAtomic(filepath.Join(s.dir, "usage.json"), s.touched); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RebuildIndex(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index Index
+	if err := json.Unmarshal(data, &index); err != nil || index.Terms == nil || len(index.Terms) != 0 {
+		t.Fatal(string(data), err)
+	}
+	if usage, err := s.loadUsage(); err != nil || len(usage) != 0 || len(s.touched) != 0 {
+		t.Fatal(err, usage, s.touched)
+	}
+}
+
+func TestUsageWriteFailureKeepsCachedState(t *testing.T) {
+	s := NewStore(t.TempDir())
+	lock, err := s.writer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := os.Mkdir(filepath.Join(s.dir, "usage.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s.touched = map[string]time.Time{"old": now}
+	s.publishUsage(map[string]time.Time{"new": now}, true)
+	if len(s.touched) != 1 || s.touched["old"] != now {
+		t.Fatal(s.touched)
 	}
 }

@@ -1576,3 +1576,46 @@ func TestStatusReportsBuildVersion(t *testing.T) {
 		t.Fatalf("status %d: %s", response.Code, response.Body.String())
 	}
 }
+
+func TestWorkspaceErrorMappingAcrossHandlers(t *testing.T) {
+	for _, tc := range []struct {
+		h    *handler
+		want int
+	}{
+		{&handler{}, http.StatusServiceUnavailable},
+		{&handler{service: &Service{}, workspaces: &WorkspaceRegistry{}}, http.StatusRequestTimeout},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, route := range []struct {
+			method string
+			serve  http.HandlerFunc
+		}{
+			{"GET", tc.h.handleConversations}, {"GET", tc.h.handleConversationHistory}, {"GET", tc.h.handleDoctor},
+			{"GET", tc.h.handleGroupParticipants}, {"POST", tc.h.handleGroupParticipants},
+		} {
+			req := httptest.NewRequestWithContext(ctx, route.method, "/?workspace_id=test", strings.NewReader(`{"workspace_id":"test"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			route.serve(w, req)
+			if w.Code != tc.want || strings.Contains(w.Body.String(), "service is unavailable") {
+				t.Fatal(route.method, w.Code, w.Body.String())
+			}
+		}
+	}
+}
+
+func TestCancelAfterSessionPreparationSettlesTurn(t *testing.T) {
+	service := NewService(ServiceOptions{WorkspaceRoot: t.TempDir(), Model: "test", SystemPrompt: "test", Client: &taskScriptClient{}})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var id string
+	_, err := service.HandleTurnWithOptions(ctx, TurnRequest{Message: "work"}, TurnOptions{SessionSink: func(sessionID string) { id = sessionID; cancel() }})
+	if !errors.Is(err, context.Canceled) || id == "" {
+		t.Fatal(id, err)
+	}
+	s, err := service.store.Open(id)
+	if err != nil || s.Meta().Status != session.Status(turn.Interrupted) {
+		t.Fatal(s, err)
+	}
+}

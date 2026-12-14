@@ -242,17 +242,51 @@ func TestMigrationRetriesPreserveReceipt(t *testing.T) {
 		t.Fatal("wrong compact content")
 	}
 	// A retry of a legacy partial migration must also preserve the journal.
-	restore(s.WorkingMessagesPath(), b.Working)
-	if err = s.persistMeta(); err != nil {
+	for _, state := range []string{"older", "missing"} {
+		t.Run(state, func(t *testing.T) {
+			if state == "older" {
+				restore(s.WorkingMessagesPath(), b.Working)
+				older := time.Now().Add(-time.Hour)
+				if err := os.Chtimes(s.WorkingMessagesPath(), older, older); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := os.Stat(s.WorkingMessagesPath()); !os.IsNotExist(err) {
+				t.Fatal("expected absent working snapshot", err)
+			}
+			if err := s.persistMeta(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CompactSession(s.ID()); err != nil {
+				t.Fatal(err)
+			}
+			if _, got, err := s.verifiedBackup(); err != nil || got != b {
+				t.Fatal(got, err)
+			}
+			if saved, err := store.Open(s.ID()); err != nil || saved.TranscriptMode() != TranscriptModeCompact {
+				t.Fatal(saved, err)
+			}
+		})
+	}
+	// A changed snapshot must not be mistaken for an interrupted replacement.
+	if err := s.persistMeta(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.CompactSession(s.ID()); err != nil {
+	if err := s.SaveWorkingMessages(rows[:1]); err != nil {
 		t.Fatal(err)
 	}
-	if _, got, err := s.verifiedBackup(); err != nil || got != b {
-		t.Fatal(got, err)
+	if _, err := store.CompactSession(s.ID()); err == nil {
+		t.Fatal("accepted changed working snapshot")
+	}
+	if _, got, err := s.backupReceipt(); err != nil || got != b {
+		t.Fatal("replaced receipt", got, err)
+	}
+	if err := s.removeSeparateWorkingMessages(); err != nil {
+		t.Fatal(err)
 	}
 	// Simulate interruption after restoring only the journal.
+	if _, err := store.CompactSession(s.ID()); err != nil {
+		t.Fatal(err)
+	}
 	restore(s.MessagesPath(), b.Journal)
 	if err = store.RestoreFullSession(s.ID()); err != nil {
 		t.Fatal(err)
@@ -304,5 +338,46 @@ func TestVisitMessagesAllowsReentrantRead(t *testing.T) {
 	}
 	if err = s.VisitMessagesFrom(info, 0, func(_ map[string]any, offset int64) error { _, err := s.ReadMessageAt(offset, 1024); return err }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDiscardAndMaintenanceTolerateConcurrentRemoval(t *testing.T) {
+	store := NewStore(t.TempDir())
+	s, err := store.Create(CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, release, err := store.OpenForWrite(s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.DiscardUnstarted()
+	release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Open(s.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DiscardUnstarted(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(s.Dir()); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err = s.DiscardUnstarted(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(s.Dir()), "."+s.ID()+".context.lock")); !os.IsNotExist(err) {
+		t.Fatal("cleanup recreated the context lock", err)
+	}
+	if err = store.maintain(s.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(s.Dir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.maintain(s.ID()); !os.IsNotExist(err) {
+		t.Fatal("missing metadata should be reported", err)
 	}
 }

@@ -35,10 +35,23 @@ type Verifier struct {
 	Path     string `json:"path,omitempty"`
 	Required bool   `json:"required"`
 }
+
+// Preserve mandatory checks for manifests that omit required.
+func (v *Verifier) UnmarshalJSON(data []byte) error {
+	type plain Verifier
+	value := plain{Required: true}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*v = Verifier(value)
+	return nil
+}
+
 type VerifyResult struct {
-	Type    string `json:"type"`
-	Passed  bool   `json:"passed"`
-	Message string `json:"message,omitempty"`
+	Required bool   `json:"required"`
+	Type     string `json:"type"`
+	Passed   bool   `json:"passed"`
+	Message  string `json:"message,omitempty"`
 }
 type TaskResult struct {
 	Source     string         `json:"source"`
@@ -113,7 +126,7 @@ func replayTask(task Task, root string) TaskResult {
 func grade(task Task, source, output, root string, evidence *Evidence, err error, started time.Time) TaskResult {
 	expected := "completed"
 	for _, v := range task.Verifiers {
-		if v.Type == "session_state" && v.Value != "" && v.Value != "continued" {
+		if v.Required && v.Type == "session_state" && v.Value != "" && v.Value != "continued" {
 			expected = v.Value
 		}
 	}
@@ -129,7 +142,7 @@ func grade(task Task, source, output, root string, evidence *Evidence, err error
 	}
 	item.Verifiers = VerifyWithEvidence(task, output, root, evidence)
 	for _, v := range item.Verifiers {
-		if !v.Passed {
+		if v.Required && !v.Passed {
 			item.Passed = false
 		}
 	}
@@ -168,7 +181,7 @@ func Verify(task Task, output, root string) []VerifyResult {
 func VerifyWithEvidence(task Task, output, root string, evidence *Evidence) []VerifyResult {
 	results := make([]VerifyResult, 0, len(task.Verifiers))
 	for _, v := range task.Verifiers {
-		result := VerifyResult{Type: v.Type, Passed: true}
+		result := VerifyResult{Type: v.Type, Required: v.Required, Passed: true}
 		switch v.Type {
 		case "exact":
 			result.Passed = output == v.Value

@@ -53,7 +53,7 @@ func (s *Store) snapshot() (*snapshot, error) {
 	info, err := os.Stat(s.EntriesPath())
 	if errors.Is(err, os.ErrNotExist) {
 		s.cache = nil
-		return &snapshot{}, nil
+		return &snapshot{entries: map[string]Entry{}, terms: map[string][]string{}, words: map[string]int{}}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -298,6 +298,12 @@ func (s *Store) touch(results []Result) {
 			changed = true
 		}
 	}
+	s.publishUsage(used, changed)
+}
+
+// Only cache usage that is already on disk or was successfully persisted.
+// The caller holds the writer lock.
+func (s *Store) publishUsage(used map[string]time.Time, changed bool) {
 	if changed && writeJSONAtomic(filepath.Join(s.dir, "usage.json"), used) != nil {
 		return
 	}

@@ -30,7 +30,20 @@ func runGitInput(dir, index string, input []byte, args ...string) (string, error
 }
 
 func deliverablePath(path string) bool {
+	return allowedPatchPath(path, false)
+}
+
+func allowedPatchPath(path string, modified bool) bool {
 	lower := strings.ToLower(filepath.ToSlash(path))
+	if !filepath.IsLocal(path) || strings.Contains("/"+lower, "/.agent/") {
+		return false
+	}
+	if modified {
+		switch filepath.Base(path) {
+		case ".env.example", ".env.sample", ".env.template":
+			return true
+		}
+	}
 	base := strings.ToLower(filepath.Base(path))
 	// Match credential filenames, not source modules such as token_budget.go.
 	ext := filepath.Ext(base)
@@ -41,7 +54,7 @@ func deliverablePath(path string) bool {
 			return false
 		}
 	}
-	return filepath.IsLocal(path) && !strings.HasPrefix(base, ".env") && !strings.Contains("/"+lower, "/.agent/")
+	return !strings.HasPrefix(base, ".env")
 }
 
 // Never stage in the parent or agent's index. Include tracked deletions and
@@ -119,7 +132,7 @@ func diffTrees(base, final string, git func(...string) (string, error)) (string,
 	if err != nil {
 		return "", nil, err
 	}
-	names, err := git("diff", "--name-only", "--no-color", "--no-renames", "-z", base, final, "--")
+	names, err := git("diff", "--name-status", "--no-color", "--no-renames", "-z", base, final, "--")
 	if err != nil {
 		return "", nil, err
 	}
@@ -129,11 +142,18 @@ func diffTrees(base, final string, git func(...string) (string, error)) (string,
 	if names == "" {
 		return "", nil, nil
 	}
-	changed := strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
-	for _, name := range changed {
-		if !deliverablePath(name) {
+	// With --no-renames each entry is exactly status NUL path NUL.
+	fields := strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
+	if len(fields)%2 != 0 {
+		return "", nil, errors.New("malformed Git name-status output")
+	}
+	changed := make([]string, 0, len(fields)/2)
+	for i := 0; i < len(fields); i += 2 {
+		status, name := fields[i], fields[i+1]
+		if !allowedPatchPath(name, status == "M") {
 			return "", nil, fmt.Errorf("patch contains restricted file %q", name)
 		}
+		changed = append(changed, name)
 	}
 	return patch, changed, nil
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"bqagent/internal/agent"
@@ -118,6 +119,31 @@ func (c *faultClient) CreateChatCompletionStream(ctx context.Context, model stri
 	return c.ChatCompletionClient.CreateChatCompletionStream(ctx, model, m, defs, emit)
 }
 
+func (c *faultClient) CreateChatCompletionWithOptions(ctx context.Context, model string, m []map[string]any, defs []tools.Definition, opts agent.ChatCompletionOptions) (agent.AssistantMessage, error) {
+	if inner, ok := c.ChatCompletionClient.(interface {
+		CreateChatCompletionWithOptions(context.Context, string, []map[string]any, []tools.Definition, agent.ChatCompletionOptions) (agent.AssistantMessage, error)
+	}); ok && c.first == nil {
+		return inner.CreateChatCompletionWithOptions(ctx, model, m, defs, opts)
+	}
+	return c.CreateChatCompletion(ctx, model, m, defs)
+}
+
+func (c *faultClient) CreateChatCompletionStreamWithOptions(ctx context.Context, model string, m []map[string]any, defs []tools.Definition, opts agent.ChatCompletionOptions, emit func(string)) (agent.AssistantMessage, error) {
+	if inner, ok := c.ChatCompletionClient.(interface {
+		CreateChatCompletionStreamWithOptions(context.Context, string, []map[string]any, []tools.Definition, agent.ChatCompletionOptions, func(string)) (agent.AssistantMessage, error)
+	}); ok && c.first == nil {
+		return inner.CreateChatCompletionStreamWithOptions(ctx, model, m, defs, opts, emit)
+	}
+	return c.CreateChatCompletionStream(ctx, model, m, defs, emit)
+}
+
+func (c *faultClient) CountInputTokens(ctx context.Context, model string, m []map[string]any, defs []tools.Definition, opts agent.ChatCompletionOptions) (agent.InputTokenCount, error) {
+	if inner, ok := c.ChatCompletionClient.(agent.InputTokenCounter); ok {
+		return inner.CountInputTokens(ctx, model, m, defs, opts)
+	}
+	return agent.InputTokenCount{}, agent.ErrInputTokenCountUnsupported
+}
+
 func failedCall(fixture string) agent.AssistantMessage {
 	call := agent.FunctionCall{Name: "read_file", Arguments: "{\"path\":"}
 	if fixture == "unknown-tool" {
@@ -126,11 +152,24 @@ func failedCall(fixture string) agent.AssistantMessage {
 	return agent.AssistantMessage{Role: "assistant", ToolCalls: []agent.ToolCall{{ID: "step-1", Type: "function", Function: call}}}
 }
 
+type nativeSearcher interface {
+	SupportsNativeWebSearch(string) bool
+	NativeWebSearch(context.Context, string, string) (string, error)
+}
+
 func injectFault(client agent.ChatCompletionClient, task Task) agent.ChatCompletionClient {
 	switch task.Fixture {
 	case "invalid-args", "unknown-tool":
 		first := failedCall(task.Fixture)
-		return &faultClient{ChatCompletionClient: client, first: &first}
+		wrapped := &faultClient{ChatCompletionClient: client, first: &first}
+		// Tool discovery checks this capability on the outermost client.
+		if search, ok := client.(nativeSearcher); ok {
+			return struct {
+				*faultClient
+				nativeSearcher
+			}{wrapped, search}
+		}
+		return wrapped
 	}
 	return client
 }
@@ -176,6 +215,10 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 		opts.ToolDefinitions = append(opts.ToolDefinitions, tools.StructuredMemoryDefinition())
 	}
 	opts.WorkspaceRoot = root
+	if fn := opts.Functions["memory"]; fn != nil {
+		opts.Functions["memory"] = e.captureRecall(fn)
+		defer func() { e.recallByHash = nil }()
+	}
 	if strings.HasPrefix(task.Fixture, "channel-") {
 		return runChannel(ctx, task, client, model, opts, e)
 	}
@@ -208,6 +251,7 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 	}
 	prompt := agent.NewPromptSnapshot("Complete this evaluation task using the available tools.", "", model, opts.APIType)
 	traces := apptrace.NewStore(root)
+	var runID string
 	execute := func(input string, prelude bool) (string, error) {
 		s, release, err := appruntime.AcquireSession(ctx, store, saved.ID(), nil)
 		if err != nil {
@@ -219,7 +263,6 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 			return "", err
 		}
 		if !prelude {
-			e.SessionID = s.ID()
 			for _, row := range c.Messages {
 				if task.Fixture == "resume-compaction" && row["role"] == "user" && row["content"] == "Keep the selection." {
 					e.Compacted = true
@@ -241,6 +284,9 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 		recorder, err := traces.Create(s.ID(), "", "", "eval_turn", model, input)
 		if err != nil {
 			return "", err
+		}
+		if !prelude {
+			runID = recorder.RunID()
 		}
 		opts.Trace = recorder
 		opts.TurnID = recorder.TurnID()
@@ -272,18 +318,16 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 			}
 			return result.Reply, nil
 		}
-		return result.Reply, e.readRunEvents(root, recorder.RunID())
+		return result.Reply, nil
 	}
 	if task.Fixture == "resume-compaction" || task.Fixture == "resume-checkpoint" || task.Fixture == "resume-continue" {
 		if _, err := execute(priorQuestion, true); err != nil {
 			return "", err
 		}
 	}
-	output, err := execute(task.Input, false)
-	if err != nil {
-		return output, err
-	}
-	if err := e.checkSession(store, output); err != nil {
+	e.SessionID = saved.ID()
+	output, runErr := execute(task.Input, false)
+	if err := e.collectTurnEvidence(root, runID, store, output, runErr); err != nil {
 		return output, err
 	}
 	if task.Fixture == "file-edit" {
@@ -294,12 +338,19 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 	return output, nil
 }
 
+// Execution, trace parsing and session inspection may fail independently.
+func (e *Evidence) collectTurnEvidence(root, runID string, store *session.Store, output string, runErr error) error {
+	if runID != "" {
+		runErr = errors.Join(runErr, e.readRunEvents(root, runID))
+	}
+	if e.SessionID != "" {
+		runErr = errors.Join(runErr, e.checkSession(store, output))
+	}
+	return runErr
+}
+
 func (e *Evidence) checkSession(store *session.Store, output string) error {
 	s, err := store.Open(e.SessionID)
-	if err != nil {
-		return err
-	}
-	rows, err := s.LoadMessages()
 	if err != nil {
 		return err
 	}
@@ -307,6 +358,10 @@ func (e *Evidence) checkSession(store *session.Store, output string) error {
 	e.Outcome = string(s.Meta().Status)
 	if e.Channel != "" && e.Channel != "http" {
 		e.ChannelRunID = s.Meta().LastRunID
+	}
+	rows, err := s.LoadMessages()
+	if err != nil {
+		return err
 	}
 	for i := len(rows) - 1; i >= 0; i-- {
 		if rows[i]["role"] == "user" {
@@ -350,16 +405,37 @@ func checkGitDiff(ctx context.Context, root string, e *Evidence) error {
 	return nil
 }
 
-func (e *Evidence) readRecall(result string) {
+// Keep structured hits in memory until the corresponding successful trace
+// event is read. The trace preview can end in the middle of a JSON value.
+func (e *Evidence) captureRecall(fn tools.Function) tools.Function {
+	e.recallByHash = make(map[string][]string)
+	var mu sync.Mutex
+	return func(ctx context.Context, args map[string]any) (string, error) {
+		result, err := fn(ctx, args)
+		action, _ := args["action"].(string)
+		if err == nil && strings.EqualFold(strings.TrimSpace(action), "search") {
+			hits := recallContents(result)
+			key := apptrace.HashText(result)
+			mu.Lock()
+			e.recallByHash[key] = hits
+			mu.Unlock()
+		}
+		return result, err
+	}
+}
+
+func recallContents(result string) []string {
 	var decoded struct {
 		Results []memory.Result `json:"results"`
 	}
 	if json.Unmarshal([]byte(result), &decoded) != nil {
-		return
+		return nil
 	}
+	var hits []string
 	for _, r := range decoded.Results {
 		if r.Entry.ID != "" && r.Entry.State == "active" {
-			e.Recalled = append(e.Recalled, r.Entry.Content)
+			hits = append(hits, r.Entry.Content)
 		}
 	}
+	return hits
 }

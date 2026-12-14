@@ -354,6 +354,7 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		if inputs != nil {
 			pending := inputs.TakeSteering()
 			if len(pending) > 0 {
+				reviewTail = nil
 				loopGuard.investigation.reset()
 			}
 			messages, err = a.appendTurnInputs(ctx, messages, pending, false)

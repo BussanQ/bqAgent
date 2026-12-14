@@ -1,15 +1,20 @@
 package evalharness
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"bqagent/internal/agent"
 	"bqagent/internal/session"
+	"bqagent/internal/tools"
 	apptrace "bqagent/internal/trace"
 )
 
@@ -50,7 +55,7 @@ func TestTraceEvidenceUsesSuccessfulToolsAndActualErrors(t *testing.T) {
 		}
 	}
 	var e Evidence
-	if err := e.readEvents(strings.NewReader(b.String()), t.TempDir()); err != nil {
+	if err := e.readEvents(strings.NewReader(b.String()), skillWorkspace(t)); err != nil {
 		t.Fatal(err)
 	}
 	if len(e.Skills) != 1 || len(e.Recalled) != 1 || len(e.TraceErrors) != 1 || !e.matches(Verifier{Type: "tool_sequence", Value: "read_file memory"}, "") {
@@ -79,7 +84,7 @@ func TestManifestRequiresScenariosForBehavioralTasks(t *testing.T) {
 }
 
 func TestGradingRequiresPersistenceCompactionAndRecallPrecision(t *testing.T) {
-	task := Task{Verifiers: []Verifier{{Type: "checkpoint_resume", Value: "compacted"}}}
+	task := Task{Verifiers: []Verifier{{Required: true, Type: "checkpoint_resume", Value: "compacted"}}}
 	e := &Evidence{Outcome: "completed", SessionID: "s", PreviousSessionID: "s", Persisted: true, CheckpointRestored: true}
 	if grade(task, "offline_agent", "resumed", "", e, nil, time.Now()).Passed {
 		t.Fatal("ordinary resume accepted as compacted")
@@ -88,7 +93,7 @@ func TestGradingRequiresPersistenceCompactionAndRecallPrecision(t *testing.T) {
 	if !grade(task, "offline_agent", "resumed", "", e, nil, time.Now()).Passed {
 		t.Fatal("compaction rejected")
 	}
-	task.Verifiers = []Verifier{{Type: "memory_recall", Value: projectFact, Limit: 1}}
+	task.Verifiers = []Verifier{{Required: true, Type: "memory_recall", Value: projectFact, Limit: 1}}
 	e.Recalled = []string{projectFact, "noise"}
 	if grade(task, "live", "found", "", e, nil, time.Now()).Passed {
 		t.Fatal("irrelevant matches beyond limit")
@@ -135,7 +140,7 @@ func TestReportPreservesMultiTurnCostsAndSource(t *testing.T) {
 }
 
 func TestExpectedSessionStateAndLiveToolOrder(t *testing.T) {
-	task := Task{Verifiers: []Verifier{{Type: "session_state", Value: "blocked"}, {Type: "tool_sequence", Value: "read_file write_file"}}}
+	task := Task{Verifiers: []Verifier{{Required: true, Type: "session_state", Value: "blocked"}, {Required: true, Type: "tool_sequence", Value: "read_file write_file"}}}
 	e := &Evidence{SessionID: "s", Outcome: "blocked", Persisted: true, Tools: []string{"read_file", "inspect", "write_file", "read_file"}}
 	if !grade(task, "live", "done", "", e, nil, time.Now()).Passed {
 		t.Fatal("unexpected live failure")
@@ -148,9 +153,22 @@ func TestExpectedSessionStateAndLiveToolOrder(t *testing.T) {
 		t.Fatal("reversed sequence")
 	}
 }
-func TestSkillPathEvidenceStaysInWorkspace(t *testing.T) {
+func skillWorkspace(t *testing.T) string {
+	t.Helper()
 	root := t.TempDir()
-	for _, path := range []string{"./" + skillPath, filepath.Join(root, skillPath), filepath.Join(t.TempDir(), skillPath)} {
+	path := filepath.Join(root, skillPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(skillMarker), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestSkillPathEvidenceStaysInWorkspace(t *testing.T) {
+	root := skillWorkspace(t)
+	for _, path := range []string{"./" + skillPath, filepath.Join(root, skillPath), filepath.Join(skillWorkspace(t), skillPath)} {
 		var b strings.Builder
 		if err := json.NewEncoder(&b).Encode(apptrace.Event{Type: "tool_call", Data: map[string]any{"name": "read_file", "arguments": map[string]string{"path": path}, "call_status": "success", "result_summary": skillMarker}}); err != nil {
 			t.Fatal(err)
@@ -243,5 +261,160 @@ func TestBehavioralManifestReplay(t *testing.T) {
 		if !result.Passed || result.Source != "offline_agent" || result.Evidence == nil || !result.Evidence.Persisted || len(result.Evidence.Turns) == 0 {
 			t.Errorf("%s: %s verifiers=%+v evidence=%+v", result.ID, result.Error, result.Verifiers, result.Evidence)
 		}
+	}
+}
+
+func TestSkillEvidenceResolvesSymlinkedRoot(t *testing.T) {
+	root := skillWorkspace(t)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Skip(err)
+	}
+	if !isSkillPath(alias, filepath.Join(root, skillPath)) || !isSkillPath(root, filepath.Join(alias, skillPath)) {
+		t.Fatal("workspace alias mismatch")
+	}
+	if err := os.Remove(filepath.Join(root, skillPath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(skillWorkspace(t), skillPath), filepath.Join(root, skillPath)); err != nil {
+		t.Fatal(err)
+	}
+	if isSkillPath(alias, skillPath) {
+		t.Fatal("accepted symlink outside workspace")
+	}
+}
+
+func TestOptionalVerifierIsReportedWithoutAffectingGrade(t *testing.T) {
+	var task Task
+	if err := json.Unmarshal([]byte(`{"verifiers":[{"type":"exact","value":"ok"},{"type":"session_state","value":"blocked","required":false}]}`), &task); err != nil {
+		t.Fatal(err)
+	}
+	e := &Evidence{SessionID: "s", Persisted: true, Outcome: "completed"}
+	for _, output := range []string{"ok", "bad"} {
+		got := grade(task, "live", output, "", e, nil, time.Now())
+		if got.Passed != (output == "ok") || len(got.Verifiers) != 2 || !got.Verifiers[0].Required || got.Verifiers[1].Required || got.Verifiers[1].Passed {
+			t.Fatal(got)
+		}
+	}
+}
+
+type optionProbe struct {
+	scriptedClient
+	seen []agent.ChatCompletionOptions
+}
+
+func (p *optionProbe) CountInputTokens(_ context.Context, _ string, _ []map[string]any, _ []tools.Definition, opts agent.ChatCompletionOptions) (agent.InputTokenCount, error) {
+	p.seen = append(p.seen, opts)
+	return agent.InputTokenCount{Exact: true, Tokens: 42}, nil
+}
+func (p *optionProbe) CreateChatCompletionWithOptions(_ context.Context, _ string, _ []map[string]any, _ []tools.Definition, opts agent.ChatCompletionOptions) (agent.AssistantMessage, error) {
+	p.seen = append(p.seen, opts)
+	return agent.AssistantMessage{Content: "recovered"}, nil
+}
+func (p *optionProbe) CreateChatCompletionStreamWithOptions(ctx context.Context, model string, m []map[string]any, defs []tools.Definition, opts agent.ChatCompletionOptions, emit func(string)) (agent.AssistantMessage, error) {
+	reply, err := p.CreateChatCompletionWithOptions(ctx, model, m, defs, opts)
+	emit(reply.FinalContent())
+	return reply, err
+}
+func TestFaultRecoveryPreservesOptionalCapabilities(t *testing.T) {
+	opts := agent.ChatCompletionOptions{PromptCache: agent.PromptCacheOptions{Enabled: true, Key: "key"}, ServiceTier: "priority", ReasoningEffort: agent.ReasoningEffortHigh, ResponseFormat: map[string]any{"type": "json_object"}}
+	for _, fixture := range []string{"invalid-args", "unknown-tool"} {
+		p := &optionProbe{}
+		c := injectFault(p, Task{Fixture: fixture}).(*faultClient)
+		count, err := c.CountInputTokens(t.Context(), "model", nil, nil, opts)
+		if err != nil || !count.Exact || count.Tokens != 42 {
+			t.Fatal(count, err)
+		}
+		var emitted string
+		invoke := func() (agent.AssistantMessage, error) {
+			if fixture == "invalid-args" {
+				return c.CreateChatCompletionWithOptions(t.Context(), "model", nil, nil, opts)
+			}
+			return c.CreateChatCompletionStreamWithOptions(t.Context(), "model", nil, nil, opts, func(s string) { emitted += s })
+		}
+		if first, err := invoke(); err != nil || len(first.ToolCalls) != 1 || len(p.seen) != 1 || emitted != "" {
+			t.Fatal(first, err)
+		}
+		if next, err := invoke(); err != nil || next.Content != "recovered" || !reflect.DeepEqual(p.seen, []agent.ChatCompletionOptions{opts, opts}) || fixture == "unknown-tool" && emitted != "recovered" {
+			t.Fatal(next, err, p.seen, emitted)
+		}
+	}
+	c := &faultClient{ChatCompletionClient: &scriptedClient{replies: []agent.AssistantMessage{{Content: "fallback"}}}}
+	if _, err := c.CountInputTokens(t.Context(), "", nil, nil, opts); !errors.Is(err, agent.ErrInputTokenCountUnsupported) {
+		t.Fatal(err)
+	}
+	if got, err := c.CreateChatCompletionStreamWithOptions(t.Context(), "", nil, nil, opts, nil); err != nil || got.Content != "fallback" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestFailedTurnCollectsIndependentEvidence(t *testing.T) {
+	root := t.TempDir()
+	store := session.NewStore(root)
+	s, err := store.Create(session.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("provider failed")
+	if err = s.MarkFailed(cause); err != nil {
+		t.Fatal(err)
+	}
+	trace, err := apptrace.NewStore(root).Create(s.ID(), "", "", "eval_turn", "test", "input")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace.ToolCall("read_file", nil, "ok", 0, nil, apptrace.ToolExecution{CallStatus: "success"})
+	trace.ToolCall("bad_tool", nil, "", 0, context.DeadlineExceeded, apptrace.ToolExecution{CallStatus: "error"})
+	e := Evidence{SessionID: s.ID()}
+	err = e.collectTurnEvidence(root, trace.RunID(), store, "", cause)
+	if !errors.Is(err, cause) || e.Outcome != "failed" || e.Persisted || !slices.Equal(e.Tools, []string{"read_file"}) || len(e.TraceErrors) != 1 {
+		t.Fatal(err, e)
+	}
+	e = Evidence{SessionID: s.ID()}
+	err = e.collectTurnEvidence(root, "missing", store, "", cause)
+	if !errors.Is(err, cause) || !errors.Is(err, os.ErrNotExist) || e.Outcome != "failed" {
+		t.Fatal(err, e)
+	}
+}
+
+func TestRecallEvidenceSurvivesTruncatedTrace(t *testing.T) {
+	root := t.TempDir()
+	trace, err := apptrace.NewStore(root).Create("s", "", "", "eval_turn", "test", "input")
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("长", 500)
+	payload := `{"results":[{"entry":{"id":"1","state":"active","content":"` + long + `"}},{"entry":{"id":"2","state":"active","content":"` + long + `2"}},{"entry":{"id":"3","state":"active","content":"` + long + `3"}},{"entry":{"id":"4","state":"active","content":"Go"}}]}`
+	var e Evidence
+	fn := e.captureRecall(func(context.Context, map[string]any) (string, error) { return payload, nil })
+	args := map[string]any{"action": "search"}
+	result, err := fn(t.Context(), args)
+	if err != nil || result != payload {
+		t.Fatal(err)
+	}
+	trace.ToolCall("memory", args, result, 0, nil, apptrace.ToolExecution{CallStatus: "success"})
+	if err = e.readRunEvents(root, trace.RunID()); err != nil || !slices.Equal(e.Recalled, []string{long, long + "2", long + "3", "Go"}) {
+		t.Fatal(err, len(e.Recalled))
+	}
+}
+
+type localSearchProbe struct{ scriptedClient }
+
+func (*localSearchProbe) SupportsNativeWebSearch(model string) bool { return model == "test" }
+func (*localSearchProbe) NativeWebSearch(_ context.Context, model, query string) (string, error) {
+	return model + query, nil
+}
+
+func TestFaultClientPreservesModelToolDiscovery(t *testing.T) {
+	wrapped := injectFault(&localSearchProbe{}, Task{Fixture: "unknown-tool"})
+	search, ok := wrapped.(nativeSearcher)
+	if !ok || !search.SupportsNativeWebSearch("test") || search.SupportsNativeWebSearch("other") {
+		t.Fatal("native search capability changed")
+	}
+	if result, err := search.NativeWebSearch(t.Context(), "test", "query"); err != nil || result != "testquery" {
+		t.Fatal(result, err)
+	}
+	if _, ok := wrapped.(agent.InputTokenCounter); !ok {
+		t.Fatal("lost counter")
 	}
 }

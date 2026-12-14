@@ -90,11 +90,28 @@ func protectedMessages(ctx context.Context) []map[string]any {
 // The rejected draft is optional when space is tight. Only the repair
 // request sees the review. Keep it out of history and checkpoints.
 func (a *Agent) buildTurnRequest(ctx context.Context, messages []map[string]any, defs []tools.Definition, opts ChatCompletionOptions, review []map[string]any) (request, history []map[string]any, err error) {
-	request, _, err = a.buildRequestMessagesWithTail(ctx, messages, defs, opts, review)
-	if err != nil && len(review) == 2 && ctx.Err() == nil {
+	// Try the draft only on the uncompressed path. Even a successful
+	// compaction can summarize real history and publish a checkpoint.
+	if len(review) == 2 && a.contextConfig.Enabled {
+		candidate := repairToolHistory(duplicateMessages(messages))
+		if header, state := a.taskContextParts(ctx); header != "" {
+			pending, found := pendingTaskContext(messages, header, state)
+			if !found {
+				pending = map[string]any{"role": "developer", "content": header + state}
+			}
+			if pending != nil {
+				candidate = append(candidate, pending)
+			}
+		}
+		request = append(candidate, review...)
+		m := a.measureRequestTokens(ctx, request, defs, opts, false)
+		if m.tokens < a.contextConfig.CompressionTriggerTokens {
+			a.logContextBudget(ctx, len(messages), len(request), len(request), m, false, false)
+			return request, request[:len(candidate):len(candidate)], nil
+		}
 		review = review[1:]
-		request, _, err = a.buildRequestMessagesWithTail(ctx, messages, defs, opts, review)
 	}
+	request, _, err = a.buildRequestMessagesWithTail(ctx, messages, defs, opts, review)
 	if err != nil {
 		return nil, nil, err
 	}

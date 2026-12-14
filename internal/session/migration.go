@@ -74,6 +74,24 @@ func (store *Store) CompactSession(id string) (string, error) {
 		return dir, s.finishCompaction(dir, b)
 	}
 	journal, working := s.MessagesPath(), s.WorkingMessagesPath()
+	// Older builds replaced the journal before switching mode. The separate
+	// snapshot can already be older or absent. Verify both backups and any
+	// surviving snapshot before applying the normal freshness checks.
+	if _, old, err := s.backupReceipt(); err == nil && old.Journal != old.Working {
+		digest, err := fileDigest(journal)
+		if err != nil {
+			return "", err
+		}
+		if digest == old.Working {
+			dir, verified, err := s.verifiedBackup()
+			if err != nil {
+				// A changed snapshot or damaged backup must not silently
+				// replace the receipt for the original full journal.
+				return "", err
+			}
+			return dir, s.publishCompaction(dir, verified)
+		}
+	}
 	raw, err := os.Stat(journal)
 	if err != nil {
 		return "", err
@@ -124,17 +142,6 @@ func (store *Store) CompactSession(id string) (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(s.ContextDir(), "full-backup")
-	// Older builds could replace the journal before switching the mode.
-	// Never replace a receipt for that original journal with two identical hashes.
-	if b.Journal == b.Working {
-		if _, old, err := s.verifiedBackup(); err == nil && old.Working == b.Working && old.Journal != b.Journal {
-			s.meta.TranscriptMode = TranscriptModeCompact
-			if err := s.persistMeta(); err != nil {
-				return dir, err
-			}
-			return dir, s.finishCompaction(dir, old)
-		}
-	}
 	for _, file := range []struct{ path, digest string }{{journal, b.Journal}, {working, b.Working}} {
 		target := filepath.Join(dir, file.digest+".jsonl")
 		if err := copyVerified(file.path, target, file.digest); err != nil {
@@ -151,12 +158,16 @@ func (store *Store) CompactSession(id string) (string, error) {
 	if err = privatefile.WriteFile(filepath.Join(dir, "manifest.json"), manifest); err != nil {
 		return "", err
 	}
+	return dir, s.publishCompaction(dir, b)
+}
+
+func (s *Session) publishCompaction(dir string, b transcriptBackup) error {
 	// Compact readers already understand a full journal plus working snapshot.
 	s.meta.TranscriptMode = TranscriptModeCompact
-	if err = s.persistMeta(); err != nil {
-		return dir, err
+	if err := s.persistMeta(); err != nil {
+		return err
 	}
-	return dir, s.finishCompaction(dir, b)
+	return s.finishCompaction(dir, b)
 }
 
 func (s *Session) finishCompaction(dir string, b transcriptBackup) error {
@@ -189,7 +200,7 @@ func (store *Store) RestoreFullSession(id string) error {
 	return s.persistMeta()
 }
 
-func (s *Session) verifiedBackup() (string, transcriptBackup, error) {
+func (s *Session) backupReceipt() (string, transcriptBackup, error) {
 	var b transcriptBackup
 	dir := filepath.Join(s.ContextDir(), "full-backup")
 	data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
@@ -202,6 +213,14 @@ func (s *Session) verifiedBackup() (string, transcriptBackup, error) {
 	}
 	if s.ID() != b.SessionID || s.ContextNumber() != b.Context {
 		return "", b, errors.New("backup belongs to another session or context")
+	}
+	return dir, b, nil
+}
+
+func (s *Session) verifiedBackup() (string, transcriptBackup, error) {
+	dir, b, err := s.backupReceipt()
+	if err != nil {
+		return "", b, err
 	}
 	for _, digest := range []string{b.Journal, b.Working} {
 		if decoded, err := hex.DecodeString(digest); err != nil || len(decoded) != sha256.Size {

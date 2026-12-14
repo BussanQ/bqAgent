@@ -13,7 +13,7 @@ type candidateRecorder interface {
 }
 
 func (a *Agent) auditCandidate(s *runState, itemID, disposition string, message map[string]any) error {
-	if recorder, ok := a.recorder.(candidateRecorder); ok {
+	if recorder, ok := a.recorder.(candidateRecorder); ok && s != nil {
 		return recorder.RecordCandidate(map[string]any{
 			"role": transcript.CandidateRole, "turn_id": s.id, "item_id": itemID,
 			"disposition": disposition, "draft": message,

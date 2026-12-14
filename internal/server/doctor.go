@@ -32,7 +32,7 @@ func (handler *handler) handleDoctor(writer http.ResponseWriter, request *http.R
 	}
 	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: "workspace unavailable"})
+		writeWorkspaceError(writer, err)
 		return
 	}
 	defer releaseWorkspace()

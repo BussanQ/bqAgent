@@ -655,6 +655,19 @@ func (s *Store) maintainExisting() []error {
 
 func (s *Store) maintain(id string) error {
 	saved, release, err := s.OpenForWrite(id)
+	if errors.Is(err, os.ErrNotExist) {
+		// A creator may have discarded an unused session since enumeration.
+		// Still report missing metadata in a directory that exists.
+		dir, dirErr := s.sessionDir(id)
+		legacy, legacyErr := s.legacySessionDir(id)
+		if dirErr == nil && legacyErr == nil {
+			_, currentErr := os.Lstat(dir)
+			_, oldErr := os.Lstat(legacy)
+			if os.IsNotExist(currentErr) && os.IsNotExist(oldErr) {
+				return nil
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}

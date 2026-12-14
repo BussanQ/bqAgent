@@ -71,3 +71,44 @@ func TestReviewBudgetDropsOnlyOversizedDraft(t *testing.T) {
 		t.Fatal(len(req), history, err)
 	}
 }
+
+func TestReviewDraftCannotTriggerHistoryCompression(t *testing.T) {
+	client := &stubClient{responses: []AssistantMessage{{Content: "summary"}}}
+	rec := &capturingRecorder{}
+	a := NewWithOptions(client, "test", Options{Recorder: rec, Context: ContextConfig{Enabled: true, MaxInputTokens: 2000, CompressionTriggerTokens: 600, TargetInputTokens: 500, KeepLastTurns: 1, SummarizationEnabled: true}})
+	messages := overBudgetMessages()
+	review := []map[string]any{{"role": "assistant", "content": strings.Repeat("draft ", 320)}, {"role": "developer", "content": "repair"}}
+	tokens, _ := a.estimateRequestTokens(append(messages, review...), nil, ChatCompletionOptions{})
+	if tokens < 600 || tokens >= 2000 {
+		t.Fatal(tokens)
+	}
+	req, history, err := a.buildTurnRequest(t.Context(), messages, nil, ChatCompletionOptions{}, review)
+	if err != nil || len(req) != len(messages)+1 || len(history) != len(messages) || req[len(history)]["content"] != "repair" || len(client.messages) != 0 || rec.checkpoint != "" {
+		t.Fatal(err, req, history, client.messages, rec.checkpoint)
+	}
+}
+
+func TestReviewBudgetIncludesTaskAndProviderCount(t *testing.T) {
+	task := activeTestTask()
+	client := &funcCountingClient{stubClient: &stubClient{}, count: func(rows []map[string]any) InputTokenCount {
+		if countSnapshots(rows) != 1 {
+			t.Fatalf("expected one task snapshot, got %d", countSnapshots(rows))
+		}
+		for _, row := range rows {
+			if row["content"] == "draft" {
+				return InputTokenCount{Tokens: 1700, Exact: true}
+			}
+		}
+		return InputTokenCount{Tokens: 900, Exact: true}
+	}}
+	app := NewWithOptions(client, "test", Options{TaskStore: &memoryTaskStore{state: &task}, Context: ContextConfig{Enabled: true, MaxInputTokens: 2000, CompressionTriggerTokens: 1700, ExactCountTriggerPercent: 1}})
+	app.task = &task
+	review := []map[string]any{{"role": "assistant", "content": "draft"}, {"role": "developer", "content": "feedback"}}
+	for _, draft := range []string{"draft", "short"} {
+		review[0]["content"] = draft
+		req, history, err := app.buildTurnRequest(t.Context(), []map[string]any{{"role": "user", "content": "original"}}, nil, ChatCompletionOptions{}, review)
+		if err != nil || len(history) != 2 || countSnapshots(history) != 1 || req[len(req)-1]["content"] != "feedback" || (len(req) == 4) != (draft == "short") {
+			t.Fatal(err, req, history)
+		}
+	}
+}

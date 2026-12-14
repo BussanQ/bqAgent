@@ -443,10 +443,7 @@ func (s *Store) rebuildIndex() error {
 			}
 		}
 		if len(usage) != before {
-			_ = writeJSONAtomic(filepath.Join(s.dir, "usage.json"), usage)
-			s.mu.Lock()
-			s.touched = usage
-			s.mu.Unlock()
+			s.publishUsage(usage, true)
 		}
 	}
 	return writeJSONAtomic(filepath.Join(s.dir, "index.json"), Index{Version: 1, UpdatedAt: time.Now().UTC(), Terms: snap.terms})

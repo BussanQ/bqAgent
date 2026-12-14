@@ -46,8 +46,8 @@ func TestPatchUsesIsolatedTreeAndLiteralUntrackedPaths(t *testing.T) {
 		if !slices.Equal(args[len(args)-3:], []string{"dirty", "final", "--"}) {
 			t.Fatal(args)
 		}
-		if args[1] == "--name-only" {
-			return name + "\x00", nil
+		if args[1] == "--name-status" {
+			return "A\x00" + name + "\x00", nil
 		}
 		return "patch", nil
 	})
@@ -160,8 +160,8 @@ func TestSafeSourceNamesAndConfiguredDiff(t *testing.T) {
 			t.Fatal(name, err)
 		}
 		_, _, err = diffTrees("base", "committed", func(args ...string) (string, error) {
-			if args[1] == "--name-only" {
-				return name + "\x00", nil
+			if args[1] == "--name-status" {
+				return "A\x00" + name + "\x00", nil
 			}
 			return "patch", nil
 		})
@@ -240,6 +240,26 @@ func TestDirtyWorktreeSourcePatchApplyAndCleanup(t *testing.T) {
 	for _, name := range names {
 		if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != "package demo\n" {
 			t.Fatal(name, err)
+		}
+	}
+}
+
+func TestDiffTreesAllowsOnlyTrackedTemplateEdits(t *testing.T) {
+	for _, tc := range []struct {
+		status, path string
+		allow        bool
+	}{
+		{"M", ".env.example", true}, {"M", "config/.env.sample", true}, {"M", ".env.template", true},
+		{"A", ".env.example", false}, {"T", ".env.sample", false}, {"M", ".env.local", false}, {"M", "nested/.agent/.env.template", false},
+	} {
+		_, files, err := diffTrees("base", "final", func(args ...string) (string, error) {
+			if args[1] == "--name-status" {
+				return tc.status + "\x00" + tc.path + "\x00", nil
+			}
+			return "patch", nil
+		})
+		if (err == nil) != tc.allow || tc.allow && !slices.Equal(files, []string{tc.path}) {
+			t.Fatal(tc, files, err)
 		}
 	}
 }

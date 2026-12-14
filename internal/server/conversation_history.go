@@ -128,7 +128,7 @@ func (handler *handler) handleConversations(writer http.ResponseWriter, request 
 	}
 	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
 	defer releaseWorkspace()
@@ -163,7 +163,7 @@ func (handler *handler) handleConversationHistory(writer http.ResponseWriter, re
 	id := strings.Trim(strings.TrimPrefix(request.URL.Path, "/api/v1/webui/conversations/"), "/")
 	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
 	defer releaseWorkspace()

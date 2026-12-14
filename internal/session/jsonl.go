@@ -168,6 +168,10 @@ func readMessagesWithOffsets(path string, offsets *[]int64, repair bool) ([]map[
 					if int64(len(content)) != version.Size() || !bytes.Equal(content[offset:], raw) {
 						return nil, ErrContextBusy
 					}
+					// Windows may deny replacing a file with an open read handle.
+					if err := file.Close(); err != nil {
+						return nil, err
+					}
 					if err := preserveIncompleteTail(path, content, int(offset)); err != nil {
 						return nil, err
 					}

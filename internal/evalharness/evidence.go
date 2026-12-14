@@ -30,6 +30,7 @@ func (e *Evidence) collectUsage(store *apptrace.Store, runID string) error {
 // The verifier never derives facts from the assistant's wording. Evidence
 // is collected from the workspace, persisted session and tool/trace events.
 type Evidence struct {
+	recallByHash       map[string][]string
 	Live               bool        `json:"live,omitempty"`
 	Turns              []TurnUsage `json:"turns,omitempty"`
 	SessionID          string      `json:"session_id,omitempty"`
@@ -100,6 +101,27 @@ func (e *Evidence) readRunEvents(root, runID string) error {
 	return e.readEvents(events, root)
 }
 
+func isSkillPath(root, path string) bool {
+	if !filepath.IsAbs(path) {
+		if !filepath.IsLocal(path) {
+			return false
+		}
+		path = filepath.Join(root, path)
+	}
+	// A provider may return the canonical temp directory (e.g. /private/var)
+	// even when the workspace was created through a symlink (e.g. /var).
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, realPath)
+	return err == nil && filepath.ToSlash(rel) == skillPath
+}
+
 func (e *Evidence) readEvents(r io.Reader, root string) error {
 	decoder := json.NewDecoder(r)
 	for {
@@ -123,19 +145,18 @@ func (e *Evidence) readEvents(r io.Reader, root string) error {
 		}
 		e.Tools = append(e.Tools, name)
 		if name == "memory" {
-			e.readRecall(result)
+			digest, _ := event.Data["result_sha256"].(string)
+			recalled := e.recallByHash[digest]
+			if e.recallByHash == nil {
+				// Older traces may only have an untruncated summary.
+				recalled = recallContents(result)
+			}
+			e.Recalled = append(e.Recalled, recalled...)
 		}
 		if name == "read_file" && strings.Contains(result, skillMarker) {
 			args, _ := event.Data["arguments"].(map[string]any)
 			path, _ := args["path"].(string)
-			if filepath.IsAbs(path) {
-				var err error
-				path, err = filepath.Rel(root, path)
-				if err != nil {
-					continue
-				}
-			}
-			if filepath.ToSlash(filepath.Clean(path)) == skillPath {
+			if isSkillPath(root, path) {
 				e.Skills = append(e.Skills, skillPath)
 			}
 		}

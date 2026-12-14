@@ -89,7 +89,16 @@ func (s *Session) OpenContextLock(exclusive bool) (*os.File, error) {
 
 // DiscardUnstarted only removes a newly published session that nobody has
 // claimed or populated since its creator lost the request.
-func (s *Session) DiscardUnstarted() error {
+func (s *Session) DiscardUnstarted() (err error) {
+	// Do not recreate a gate when cleanup has already finished.
+	defer func() {
+		if errors.Is(err, ErrContextBusy) || errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+	}()
+	if _, err := os.Lstat(s.Dir()); err != nil {
+		return err
+	}
 	gate, err := s.OpenContextLock(true)
 	if err != nil {
 		return err

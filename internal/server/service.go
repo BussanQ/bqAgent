@@ -776,7 +776,6 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		}()
 	}
 	if err := ctx.Err(); err != nil {
-		markConversationFailed(conversation, err)
 		return TurnResponse{}, err
 	}
 	if conversation.Session.Meta().CurrentMode != persistedChatMode(mode) {
@@ -822,7 +821,6 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 	turnErrorWriter := service.turnErrorWriter(sessionLogWriter, options.OutputWriter)
 
 	if err := ctx.Err(); err != nil {
-		markConversationFailed(conversation, err)
 		return TurnResponse{}, err
 	}
 	if _, isModeCommand := chatModeCommand(message); isModeCommand {
@@ -861,7 +859,6 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 	}
 
 	if err := ctx.Err(); err != nil {
-		markConversationFailed(conversation, err)
 		return TurnResponse{}, err
 	}
 	if reply, handled, commandErr := service.handleFastCommand(message, conversation.Session, len(request.Images) > 0 || len(request.Files) > 0); handled {
@@ -951,7 +948,6 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		return TurnResponse{}, skillErr
 	}
 	if err := ctx.Err(); err != nil {
-		markConversationFailed(conversation, err)
 		return TurnResponse{}, err
 	}
 	resolvedFiles, attachmentErr := service.materializeFiles(conversation.Session.ID(), request.Files)
@@ -981,7 +977,6 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		markConversationFailed(conversation, err)
 		return TurnResponse{}, err
 	}
 	if err := conversation.AddSubmission(modelMessage, request.Images, submission); err != nil {

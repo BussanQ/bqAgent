@@ -20,11 +20,20 @@ func (q cancelFirstLease) LockContext(ctx context.Context, _ string) (func(), er
 	return nil, ctx.Err()
 }
 
+type unavailableQueue struct{}
+
+func (unavailableQueue) LockContext(context.Context, string) (func(), error) {
+	return nil, os.ErrPermission
+}
+
 func TestCreateSessionAbandonsOnlyUnusedSession(t *testing.T) {
 	store := session.NewStore(t.TempDir())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if _, _, err := CreateSession(ctx, store, session.CreateOptions{Chat: true}, cancelFirstLease{cancel}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, _, err := CreateSession(t.Context(), store, session.CreateOptions{Chat: true}, unavailableQueue{}); err != os.ErrPermission {
 		t.Fatal(err)
 	}
 	if list, err := store.List(0); err != nil || len(list) != 0 {

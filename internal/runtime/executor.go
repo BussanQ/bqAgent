@@ -62,7 +62,7 @@ func CreateSession(ctx context.Context, store *session.Store, options session.Cr
 		return nil, nil, err
 	}
 	saved, release, err := AcquireSession(ctx, store, fresh.ID(), queue)
-	if err != nil && ctx.Err() != nil {
+	if err != nil {
 		if cleanupErr := fresh.DiscardUnstarted(); cleanupErr != nil {
 			err = errors.Join(err, cleanupErr)
 		}

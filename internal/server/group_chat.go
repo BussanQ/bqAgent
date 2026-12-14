@@ -254,7 +254,7 @@ func (handler *handler) handleGroupParticipants(writer http.ResponseWriter, requ
 	if request.Method == http.MethodGet {
 		service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 		if err != nil {
-			writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
+			writeWorkspaceError(writer, err)
 			return
 		}
 		defer releaseWorkspace()
@@ -281,7 +281,7 @@ func (handler *handler) handleGroupParticipants(writer http.ResponseWriter, requ
 	}
 	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), payload.WorkspaceID)
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
 	defer releaseWorkspace()
