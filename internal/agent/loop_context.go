@@ -87,6 +87,21 @@ func protectedMessages(ctx context.Context) []map[string]any {
 	return messages
 }
 
+// The rejected draft is optional when space is tight. Only the repair
+// request sees the review. Keep it out of history and checkpoints.
+func (a *Agent) buildTurnRequest(ctx context.Context, messages []map[string]any, defs []tools.Definition, opts ChatCompletionOptions, review []map[string]any) (request, history []map[string]any, err error) {
+	request, _, err = a.buildRequestMessagesWithTail(ctx, messages, defs, opts, review)
+	if err != nil && len(review) == 2 && ctx.Err() == nil {
+		review = review[1:]
+		request, _, err = a.buildRequestMessagesWithTail(ctx, messages, defs, opts, review)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	n := len(request) - len(review)
+	return request, request[:n:n], nil
+}
+
 // buildRequestMessagesChecked keeps previously sent task context in history so
 // the request prefix stays stable. Unchanged context stays at its original
 // position; a task state change appends a state-only update and an instruction
@@ -102,11 +117,12 @@ func (a *Agent) buildRequestMessagesChecked(ctx context.Context, messages []map[
 // (e.g. the checkpoint instruction) and always appends them last, after any
 // task context.
 func (a *Agent) buildRequestMessagesWithTail(ctx context.Context, messages []map[string]any, definitions []tools.Definition, options ChatCompletionOptions, tail []map[string]any) (request []map[string]any, compacted []map[string]any, err error) {
+	rawCount := len(messages)
+	sanitized := repairToolHistory(duplicateMessages(messages))
 	var protected []map[string]any
 	if header, state := a.taskContextParts(ctx); header != "" {
 		text := header + state
 		if pending, found := pendingTaskContext(messages, header, state); found {
-			sanitized := repairToolHistory(duplicateMessages(messages))
 			candidate := append([]map[string]any{}, sanitized...)
 			if pending != nil {
 				candidate = append(candidate, pending)
@@ -124,12 +140,13 @@ func (a *Agent) buildRequestMessagesWithTail(ctx context.Context, messages []map
 			// Compaction already changes the prefix. Drop earlier snapshots and
 			// updates, and reserve the complete current snapshot below, outside
 			// the prunable history.
-			messages = make([]map[string]any, 0, len(sanitized))
+			messages = sanitized[:0]
 			for _, message := range sanitized {
 				if !isTaskContextMessage(message) {
 					messages = append(messages, message)
 				}
 			}
+			sanitized = messages
 			defer func() {
 				if err == nil && compacted == nil {
 					compacted = messages
@@ -140,12 +157,10 @@ func (a *Agent) buildRequestMessagesWithTail(ctx context.Context, messages []map
 	}
 	protected = append(protected, tail...)
 	if !a.contextConfig.Enabled {
-		request, compacted, _ = a.buildBudgetedRequestMessages(ctx, messages, definitions, options)
-		return append(append([]map[string]any{}, request...), protected...), compacted, nil
+		return append(sanitized, protected...), nil, nil
 	}
 	limit := a.contextConfig.MaxInputTokens - a.contextConfig.ResponseReserveTokens
 	protectedCtx := context.WithValue(ctx, protectedMessageKey{}, protected)
-	sanitized := repairToolHistory(duplicateMessages(messages))
 	fixed := sanitized[:leadingPromptMessageCount(sanitized)]
 	// The limit check uses the same measurement authority as compaction (the
 	// provider's count once the estimate nears the trigger, else the local
@@ -156,7 +171,7 @@ func (a *Agent) buildRequestMessagesWithTail(ctx context.Context, messages []map
 		}
 	}
 	var measurement requestTokenMeasurement
-	request, compacted, measurement = a.buildBudgetedRequestMessages(protectedCtx, messages, definitions, options)
+	request, compacted, measurement = a.budgetSanitized(protectedCtx, sanitized, rawCount, definitions, options)
 	if latestUserMessageIndex(sanitized) >= 0 && latestUserMessageIndex(request) < 0 {
 		return nil, nil, fmt.Errorf("context compaction lost the latest user request; refusing to send a prompt-only request")
 	}
@@ -170,14 +185,17 @@ func (a *Agent) buildRequestMessagesWithTail(ctx context.Context, messages []map
 }
 
 func (a *Agent) buildBudgetedRequestMessages(ctx context.Context, messages []map[string]any, definitions []tools.Definition, options ChatCompletionOptions) (request []map[string]any, compacted []map[string]any, measurement requestTokenMeasurement) {
-	sanitized := repairToolHistory(duplicateMessages(messages))
+	return a.budgetSanitized(ctx, repairToolHistory(duplicateMessages(messages)), len(messages), definitions, options)
+}
+
+func (a *Agent) budgetSanitized(ctx context.Context, sanitized []map[string]any, rawCount int, definitions []tools.Definition, options ChatCompletionOptions) (request []map[string]any, compacted []map[string]any, measurement requestTokenMeasurement) {
 	if !a.contextConfig.Enabled {
 		return sanitized, nil, requestTokenMeasurement{}
 	}
 
 	measurement = a.measureRequestTokens(ctx, sanitized, definitions, options, false)
 	if measurement.tokens < a.contextConfig.CompressionTriggerTokens {
-		a.logContextBudget(ctx, len(messages), len(sanitized), len(sanitized), measurement, false, false)
+		a.logContextBudget(ctx, rawCount, len(sanitized), len(sanitized), measurement, false, false)
 		return sanitized, nil, measurement
 	}
 
@@ -188,7 +206,7 @@ func (a *Agent) buildBudgetedRequestMessages(ctx context.Context, messages []map
 	pruned = hardPruneMessagesToBudget(pruned, messageTarget)
 	if !a.contextConfig.SummarizationEnabled || !shouldSummarize(measurement.tokens, a.contextConfig) {
 		pruned, prunedMeasurement := a.finalizeRequestBudget(ctx, pruned, definitions, options, measurement.exact)
-		a.logContextBudget(ctx, len(messages), len(sanitized), len(pruned), prunedMeasurement, true, false)
+		a.logContextBudget(ctx, rawCount, len(sanitized), len(pruned), prunedMeasurement, true, false)
 		return pruned, pruned, prunedMeasurement
 	}
 
@@ -196,13 +214,13 @@ func (a *Agent) buildBudgetedRequestMessages(ctx context.Context, messages []map
 	summarized, ok := a.summarizeMessages(ctx, sanitized, messageTarget)
 	if !ok {
 		pruned, prunedMeasurement := a.finalizeRequestBudget(ctx, pruned, definitions, options, measurement.exact)
-		a.logContextBudget(ctx, len(messages), len(sanitized), len(pruned), prunedMeasurement, true, false)
+		a.logContextBudget(ctx, rawCount, len(sanitized), len(pruned), prunedMeasurement, true, false)
 		a.writeProgress("上下文已裁剪，继续处理")
 		return pruned, pruned, prunedMeasurement
 	}
 	summarized, summaryMeasurement := a.finalizeRequestBudget(ctx, summarized, definitions, options, measurement.exact)
 	a.writeProgress(fmt.Sprintf("上下文已压缩（输入约 %d tokens）", summaryMeasurement.tokens))
-	a.logContextBudget(ctx, len(messages), len(sanitized), len(summarized), summaryMeasurement, true, true)
+	a.logContextBudget(ctx, rawCount, len(sanitized), len(summarized), summaryMeasurement, true, true)
 	return summarized, summarized, summaryMeasurement
 }
 
@@ -267,12 +285,11 @@ func (a *Agent) measureRequestTokens(ctx context.Context, messages []map[string]
 }
 
 func (a *Agent) estimateRequestTokens(messages []map[string]any, definitions []tools.Definition, options ChatCompletionOptions) (int, string) {
-	shapeHash := requestShapeHash(definitions, options)
-	messageHashes := hashMessages(messages)
 	a.contextUsageMu.Lock()
 	baseline := a.promptUsage
 	a.contextUsageMu.Unlock()
-	if baseline.promptTokens > 0 && baseline.requestShapeHash == shapeHash && hashesHavePrefix(messageHashes, baseline.messageHashes) {
+	if baseline.promptTokens > 0 && baseline.model == a.model && baseline.apiType == a.apiType && len(messages) >= len(baseline.messageHashes) &&
+		baseline.requestShapeHash == requestShapeHash(definitions, options) && matchesMessagePrefix(messages, baseline.messageHashes) {
 		return baseline.promptTokens + estimateMessagesTokens(messages[len(baseline.messageHashes):]), "usage+estimate"
 	}
 	return estimateVisibleRequestTokens(messages, definitions, options), "estimate"
@@ -283,7 +300,7 @@ func (a *Agent) rememberServerPromptUsage(messages []map[string]any, definitions
 		return
 	}
 	a.contextUsageMu.Lock()
-	a.promptUsage = promptUsageBaseline{
+	a.promptUsage = promptUsageBaseline{model: a.model, apiType: a.apiType,
 		messageHashes:    hashMessages(messages),
 		requestShapeHash: requestShapeHash(definitions, options),
 		promptTokens:     promptTokens,
@@ -311,7 +328,9 @@ func requestShapeHash(definitions []tools.Definition, options ChatCompletionOpti
 		Definitions    []tools.Definition
 		ResponseFormat map[string]any
 		Reasoning      ReasoningEffort
-	}{definitions, options.ResponseFormat, options.ReasoningEffort})
+		DisableTools   bool
+		Tier           string
+	}{definitions, options.ResponseFormat, options.ReasoningEffort, options.DisableTools, options.ServiceTier})
 }
 
 func hashMessages(messages []map[string]any) []string {
@@ -322,12 +341,12 @@ func hashMessages(messages []map[string]any) []string {
 	return hashes
 }
 
-func hashesHavePrefix(values []string, prefix []string) bool {
+func matchesMessagePrefix(values []map[string]any, prefix []string) bool {
 	if len(values) < len(prefix) {
 		return false
 	}
 	for index := range prefix {
-		if values[index] != prefix[index] {
+		if apptrace.HashJSON(values[index]) != prefix[index] {
 			return false
 		}
 	}
@@ -367,7 +386,16 @@ func latestUserMessageIndex(messages []map[string]any) int {
 // exceed the soft target. The checked request builder enforces the hard limit.
 // Tool calls and their results are kept or dropped together.
 func hardPruneMessagesToBudget(messages []map[string]any, targetTokens int) []map[string]any {
-	if targetTokens <= 0 || len(messages) == 0 || estimateMessagesTokens(messages) <= targetTokens {
+	if targetTokens <= 0 || len(messages) == 0 {
+		return messages
+	}
+	// Costs belong to this immutable, normalized slice only. Clipped rows
+	// get fresh estimates. Never reuse costs across changed inputs or turns.
+	costs := make([]int, len(messages)+1)
+	for i := range messages {
+		costs[i+1] = costs[i] + estimateMessagesTokens(messages[i:i+1])
+	}
+	if costs[len(messages)] <= targetTokens {
 		return messages
 	}
 
@@ -400,7 +428,7 @@ func hardPruneMessagesToBudget(messages []map[string]any, targetTokens int) []ma
 	protectedEnd = leadingPromptMessageCount(messages)
 	if protectedEnd > 0 {
 		result = append(result, messages[:protectedEnd]...)
-		remaining -= estimateMessagesTokens(messages[:protectedEnd])
+		remaining -= costs[protectedEnd]
 	}
 	if protectedEnd < len(messages) {
 		if content, _ := messages[protectedEnd]["content"].(string); strings.HasPrefix(content, EarlierConversationSummaryPrefix) {
@@ -439,7 +467,10 @@ func hardPruneMessagesToBudget(messages []map[string]any, targetTokens int) []ma
 		if available <= 0 {
 			continue
 		}
-		cost := estimateMessagesTokens(groupMessages)
+		cost := costs[group.start+len(group.messages)] - costs[group.start]
+		if index == latestUserGroup && len(reservedUser) > 0 {
+			cost = reservedUserTokens
+		}
 		if cost > available {
 			if index > latestUserGroup || (latestUserGroup < 0 && len(selected) == 0) {
 				clipped := truncateMessageGroupToBudget(groupMessages, available)

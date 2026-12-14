@@ -162,7 +162,10 @@ func (service *Service) AddGroupParticipant(sessionID, participantID string) (Gr
 	}
 	unlock := service.locker.Lock(canonicalID)
 	defer unlock()
-	saved, err := service.store.Open(canonicalID)
+	saved, release, err := service.store.OpenForWrite(canonicalID)
+	if err == nil {
+		defer release()
+	}
 	if err != nil {
 		return GroupInfo{}, err
 	}
@@ -209,7 +212,10 @@ func (service *Service) RemoveGroupParticipant(sessionID, participantID string) 
 	}
 	unlock := service.locker.Lock(canonicalID)
 	defer unlock()
-	saved, err := service.store.Open(canonicalID)
+	saved, release, err := service.store.OpenForWrite(canonicalID)
+	if err == nil {
+		defer release()
+	}
 	if err != nil {
 		return GroupInfo{}, err
 	}
@@ -246,11 +252,12 @@ func (handler *handler) handleGroupParticipants(writer http.ResponseWriter, requ
 		return
 	}
 	if request.Method == http.MethodGet {
-		service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
+		service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 		if err != nil {
 			writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
 			return
 		}
+		defer releaseWorkspace()
 		writeJSON(writer, http.StatusOK, GroupInfo{Scheduler: groupScheduler, Participants: service.GroupParticipants()})
 		return
 	}
@@ -272,11 +279,12 @@ func (handler *handler) handleGroupParticipants(writer http.ResponseWriter, requ
 		writeError(writer, http.StatusBadRequest, chatResponse{Error: "request must contain exactly one JSON object"})
 		return
 	}
-	service, err := handler.serviceForWorkspace(payload.WorkspaceID)
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), payload.WorkspaceID)
 	if err != nil {
 		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
 		return
 	}
+	defer releaseWorkspace()
 	var info GroupInfo
 	if request.Method == http.MethodDelete {
 		info, err = service.RemoveGroupParticipant(payload.SessionID, payload.Participant)

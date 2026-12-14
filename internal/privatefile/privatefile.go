@@ -8,12 +8,15 @@
 package privatefile
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 
 	"bqagent/internal/atomicfile"
 )
+
+var ErrLockBusy = errors.New("file lock is held")
 
 const (
 	DirMode  os.FileMode = 0o700

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 type WorkspaceFactory func(context.Context, string) (*Service, io.Closer, error)
@@ -39,18 +41,24 @@ type WorkspaceRegistryOptions struct {
 }
 
 type workspaceRegistryEntry struct {
+	refs    int
+	touched time.Time
 	info    WorkspaceInfo
 	service *Service
 	closer  io.Closer
 }
 
 type workspaceRegistryPending struct {
-	done  chan struct{}
-	entry *workspaceRegistryEntry
-	err   error
+	done   chan struct{}
+	cancel context.CancelFunc
+	entry  *workspaceRegistryEntry
+	err    error
 }
 
 type WorkspaceRegistry struct {
+	idleTimer *time.Timer
+	dormant   map[string]WorkspaceInfo
+
 	mu        sync.Mutex
 	defaultID string
 	roots     map[string]WorkspaceRootInfo
@@ -90,6 +98,7 @@ func NewWorkspaceRegistry(options WorkspaceRegistryOptions) (*WorkspaceRegistry,
 	}
 	registry := &WorkspaceRegistry{
 		defaultID: defaultInfo.ID,
+		dormant:   make(map[string]WorkspaceInfo),
 		roots:     roots,
 		entries:   make(map[string]*workspaceRegistryEntry),
 		pending:   make(map[string]*workspaceRegistryPending),
@@ -158,20 +167,136 @@ func (registry *WorkspaceRegistry) Root(id string) (WorkspaceRootInfo, bool) {
 	return root, ok
 }
 
+// Resolve is a short-lived lookup. Handlers must acquire a reference for
+// their full lifetime, including streaming the final replay bytes.
 func (registry *WorkspaceRegistry) Resolve(id string) (*Service, WorkspaceInfo, error) {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
+	svc, info, release, err := registry.Acquire(context.Background(), id)
+	if err == nil {
+		release()
+	}
+	return svc, info, err
+}
+
+func (registry *WorkspaceRegistry) Acquire(ctx context.Context, id string) (*Service, WorkspaceInfo, func(), error) {
 	if strings.TrimSpace(id) == "" {
 		id = registry.defaultID
 	}
-	entry := registry.entries[id]
-	if entry == nil {
-		return nil, WorkspaceInfo{}, os.ErrNotExist
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, WorkspaceInfo{}, nil, err
+		}
+		registry.mu.Lock()
+		if registry.closed {
+			registry.mu.Unlock()
+			return nil, WorkspaceInfo{}, nil, errors.New("workspace registry is closed")
+		}
+		if entry := registry.entries[id]; entry != nil {
+			entry.refs++
+			registry.mu.Unlock()
+			release := sync.OnceFunc(func() {
+				registry.mu.Lock()
+				entry.refs--
+				entry.touched = time.Now()
+				registry.mu.Unlock()
+			})
+			return entry.service, entry.info, release, nil
+		}
+		info, known := registry.dormant[id]
+		registry.mu.Unlock()
+		if !known {
+			return nil, WorkspaceInfo{}, nil, os.ErrNotExist
+		}
+		// Revalidate allowed roots and symlinks before rebuilding, coalescing
+		// concurrent requests through the same pending build as an explicit open.
+		reopened, err := registry.Open(ctx, info.RootID, info.RelativePath)
+		if err != nil {
+			return nil, WorkspaceInfo{}, nil, err
+		}
+		if reopened.ID != id {
+			return nil, WorkspaceInfo{}, nil, os.ErrNotExist
+		}
 	}
-	return entry.service, entry.info, nil
+}
+
+const workspaceIdleTimeout = 30 * time.Minute
+
+// TryLock avoids blocking unrelated lookups behind an active queue or turn.
+func (s *Service) workspaceBusy() bool {
+	if s == nil {
+		return false
+	}
+	if a := s.activeTurns; a != nil {
+		if !a.mu.TryLock() {
+			return true
+		}
+		busy := len(a.turns) > 0
+		a.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	if r := s.webTurns; r != nil {
+		if !r.queueMu.TryLock() {
+			return true
+		}
+		defer r.queueMu.Unlock()
+		if len(r.queueLeases) > 0 || len(r.rewinding) > 0 || !r.mu.TryLock() {
+			return true
+		}
+		defer r.mu.Unlock()
+		// Keep completed turns for their entire replay window as well.
+		return len(r.turns) > 0
+	}
+	return false
+}
+
+func (registry *WorkspaceRegistry) scheduleCollectionLocked() {
+	if registry.idleTimer == nil && len(registry.entries) > 1 && !registry.closed {
+		registry.idleTimer = time.AfterFunc(5*time.Minute, func() { registry.collectIdle(time.Now()) })
+	}
+}
+
+func (registry *WorkspaceRegistry) collectIdle(now time.Time) {
+	registry.mu.Lock()
+	if registry.idleTimer != nil {
+		registry.idleTimer.Stop()
+		registry.idleTimer = nil
+	}
+	if registry.closed {
+		registry.mu.Unlock()
+		return
+	}
+	var retired []io.Closer
+	for id, entry := range registry.entries {
+		if id == registry.defaultID {
+			continue
+		}
+		if entry.refs > 0 || entry.service.workspaceBusy() {
+			entry.touched = now
+			continue
+		}
+		if now.Sub(entry.touched) < workspaceIdleTimeout {
+			continue
+		}
+		registry.dormant[id] = entry.info
+		delete(registry.entries, id)
+		if entry.closer != nil {
+			retired = append(retired, entry.closer)
+		}
+	}
+	registry.scheduleCollectionLocked()
+	registry.mu.Unlock()
+	for _, closer := range retired {
+		if err := closer.Close(); err != nil {
+			log.Printf("close idle workspace: %v", err)
+		}
+	}
 }
 
 func (registry *WorkspaceRegistry) Open(ctx context.Context, rootID, relative string) (WorkspaceInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return WorkspaceInfo{}, err
+	}
 	root, ok := registry.Root(rootID)
 	if !ok {
 		return WorkspaceInfo{}, fmt.Errorf("workspace root not found: %w", os.ErrNotExist)
@@ -211,30 +336,44 @@ func (registry *WorkspaceRegistry) Open(ctx context.Context, rootID, relative st
 		return WorkspaceInfo{}, errors.New("workspace registry is closed")
 	}
 	if entry := registry.entries[info.ID]; entry != nil {
+		entry.touched = time.Now()
 		registry.mu.Unlock()
 		return entry.info, nil
 	}
-	if pending := registry.pending[info.ID]; pending != nil {
+	if err := ctx.Err(); err != nil {
 		registry.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return WorkspaceInfo{}, ctx.Err()
-		case <-pending.done:
-			if pending.err != nil {
-				return WorkspaceInfo{}, pending.err
-			}
-			return pending.entry.info, nil
-		}
+		return WorkspaceInfo{}, err
 	}
-	pending := &workspaceRegistryPending{done: make(chan struct{})}
-	registry.pending[info.ID] = pending
+	pending := registry.pending[info.ID]
+	if pending == nil {
+		// The registry owns a shared build. Each waiter may leave independently.
+		buildCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		pending = &workspaceRegistryPending{done: make(chan struct{}), cancel: cancel}
+		registry.pending[info.ID] = pending
+		go registry.buildWorkspace(buildCtx, info, pending)
+	}
 	registry.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return WorkspaceInfo{}, ctx.Err()
+	case <-pending.done:
+		if err := ctx.Err(); err != nil {
+			return WorkspaceInfo{}, err
+		}
+		if pending.err != nil {
+			return WorkspaceInfo{}, pending.err
+		}
+		return pending.entry.info, nil
+	}
+}
 
+func (registry *WorkspaceRegistry) buildWorkspace(ctx context.Context, info WorkspaceInfo, pending *workspaceRegistryPending) {
+	defer pending.cancel()
 	build := func() (*workspaceRegistryEntry, error) {
 		if registry.factory == nil {
 			return nil, fmt.Errorf("workspace service factory is unavailable")
 		}
-		service, closer, err := registry.factory(ctx, canonical)
+		service, closer, err := registry.factory(ctx, info.Path)
 		if err != nil {
 			return nil, err
 		}
@@ -245,7 +384,10 @@ func (registry *WorkspaceRegistry) Open(ctx context.Context, rootID, relative st
 	registry.mu.Lock()
 	delete(registry.pending, info.ID)
 	if buildErr == nil && !registry.closed {
+		entry.touched = time.Now()
 		registry.entries[info.ID] = entry
+		delete(registry.dormant, info.ID)
+		registry.scheduleCollectionLocked()
 	} else if buildErr == nil {
 		buildErr = errors.New("workspace registry is closed")
 	}
@@ -253,13 +395,9 @@ func (registry *WorkspaceRegistry) Open(ctx context.Context, rootID, relative st
 	pending.err = buildErr
 	close(pending.done)
 	registry.mu.Unlock()
-	if buildErr != nil {
-		if entry != nil && entry.closer != nil {
-			_ = entry.closer.Close()
-		}
-		return WorkspaceInfo{}, buildErr
+	if buildErr != nil && entry != nil && entry.closer != nil {
+		_ = entry.closer.Close()
 	}
-	return entry.info, nil
 }
 
 func (registry *WorkspaceRegistry) Close() error {
@@ -269,6 +407,12 @@ func (registry *WorkspaceRegistry) Close() error {
 		return nil
 	}
 	registry.closed = true
+	for _, pending := range registry.pending {
+		pending.cancel()
+	}
+	if registry.idleTimer != nil {
+		registry.idleTimer.Stop()
+	}
 	entries := make([]*workspaceRegistryEntry, 0, len(registry.entries))
 	for _, entry := range registry.entries {
 		entries = append(entries, entry)

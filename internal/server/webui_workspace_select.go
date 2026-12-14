@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,11 +50,12 @@ func (channel *WebUIChannel) handleWorkspaceConfigCreate(writer http.ResponseWri
 		writeError(writer, http.StatusMethodNotAllowed, chatResponse{Error: "method not allowed"})
 		return
 	}
-	service, _, err := channel.resolveService(request.URL.Query().Get("workspace_id"))
+	service, _, releaseWorkspace, err := channel.resolveService(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: "workspace not found"})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 	ws := &workspace.Workspace{Root: service.workspaceRoot}
 	created := !ws.HasLocalAgentConfig()
 	if err := ws.EnsureLocalConfig(); err != nil {
@@ -214,6 +216,10 @@ func (channel *WebUIChannel) handleWorkspaceOpen(writer http.ResponseWriter, req
 	}
 	info, err := channel.workspaces.Open(request.Context(), strings.TrimSpace(payload.RootID), payload.Path)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			writeWorkspaceError(writer, err)
+			return
+		}
 		status := http.StatusBadRequest
 		if errors.Is(err, os.ErrNotExist) {
 			status = http.StatusNotFound

@@ -1,6 +1,7 @@
 package evalharness
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -30,6 +31,7 @@ type Task struct {
 type Verifier struct {
 	Type     string `json:"type"`
 	Value    string `json:"value,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
 	Path     string `json:"path,omitempty"`
 	Required bool   `json:"required"`
 }
@@ -39,6 +41,9 @@ type VerifyResult struct {
 	Message string `json:"message,omitempty"`
 }
 type TaskResult struct {
+	Source     string         `json:"source"`
+	Evidence   *Evidence      `json:"evidence,omitempty"`
+	Error      string         `json:"error,omitempty"`
 	ID         string         `json:"id"`
 	RunID      string         `json:"run_id,omitempty"`
 	Category   string         `json:"category"`
@@ -83,18 +88,10 @@ func RunReplay(manifest Manifest, suite, root string, runTraceEnabled bool) Repo
 		if suite != "all" && task.Suite != suite {
 			continue
 		}
-		start := time.Now()
-		results := Verify(task, task.ReplayOutput, root)
-		passed := true
-		for _, result := range results {
-			if !result.Passed {
-				passed = false
-			}
-		}
-		item := TaskResult{ID: task.ID, Category: task.Category, Passed: passed, DurationMS: time.Since(start).Milliseconds(), Output: task.ReplayOutput, Verifiers: results}
+		item := replayTask(task, root)
 		item.RunID = RecordTaskTrace(root, report.ID, task, item, runTraceEnabled)
 		report.Results = append(report.Results, item)
-		if passed {
+		if item.Passed {
 			report.Passed++
 		} else {
 			report.Failed++
@@ -102,6 +99,42 @@ func RunReplay(manifest Manifest, suite, root string, runTraceEnabled bool) Repo
 	}
 	report.FinishedAt = time.Now().UTC()
 	return report
+}
+
+func replayTask(task Task, root string) TaskResult {
+	if task.Fixture == "" {
+		return grade(task, "text_fixture", task.ReplayOutput, root, nil, nil, time.Now())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return RunScenario(ctx, task, nil)
+}
+
+func grade(task Task, source, output, root string, evidence *Evidence, err error, started time.Time) TaskResult {
+	expected := "completed"
+	for _, v := range task.Verifiers {
+		if v.Type == "session_state" && v.Value != "" && v.Value != "continued" {
+			expected = v.Value
+		}
+	}
+	if evidence != nil {
+		evidence.Live = source == "live"
+	}
+	item := TaskResult{ID: task.ID, Category: task.Category, Source: source, Output: output, Evidence: evidence, Passed: err == nil && len(task.Verifiers) > 0}
+	if err != nil {
+		item.Error = err.Error()
+	} else if source != "text_fixture" && (evidence == nil || evidence.Outcome != expected || !evidence.Persisted) {
+		item.Passed = false
+		item.Error = fmt.Sprintf("missing persisted turn with status %q", expected)
+	}
+	item.Verifiers = VerifyWithEvidence(task, output, root, evidence)
+	for _, v := range item.Verifiers {
+		if !v.Passed {
+			item.Passed = false
+		}
+	}
+	item.DurationMS = time.Since(started).Milliseconds()
+	return item
 }
 
 func RecordTaskTrace(root, evalID string, task Task, result TaskResult, runTraceEnabled bool) string {
@@ -112,6 +145,11 @@ func RecordTaskTrace(root, evalID string, task Task, result TaskResult, runTrace
 	if err != nil {
 		return ""
 	}
+	data := map[string]any{"source": result.Source, "task_id": task.ID}
+	if result.Evidence != nil {
+		data["turns"] = result.Evidence.Turns
+	}
+	_ = recorder.Event("eval_source", data)
 	for _, verifier := range result.Verifiers {
 		recorder.AddVerifier(apptrace.VerifierResult{Name: verifier.Type, Passed: verifier.Passed, Message: verifier.Message})
 	}
@@ -124,6 +162,10 @@ func RecordTaskTrace(root, evalID string, task Task, result TaskResult, runTrace
 }
 
 func Verify(task Task, output, root string) []VerifyResult {
+	return VerifyWithEvidence(task, output, root, nil)
+}
+
+func VerifyWithEvidence(task Task, output, root string, evidence *Evidence) []VerifyResult {
 	results := make([]VerifyResult, 0, len(task.Verifiers))
 	for _, v := range task.Verifiers {
 		result := VerifyResult{Type: v.Type, Passed: true}
@@ -147,14 +189,24 @@ func Verify(task Task, output, root string) []VerifyResult {
 			} else {
 				_, result.Passed = decoded[v.Value]
 			}
-		case "file_exists":
-			_, err := os.Stat(filepath.Join(root, v.Path))
-			result.Passed = err == nil
-		case "file_content":
-			content, err := os.ReadFile(filepath.Join(root, v.Path))
-			result.Passed = err == nil && strings.Contains(string(content), v.Value)
+		case "file_exists", "file_content":
+			dir, err := os.OpenRoot(root)
+			result.Passed = false
+			if err == nil {
+				if v.Type == "file_exists" {
+					info, err := dir.Stat(v.Path)
+					result.Passed = err == nil && info.Mode().IsRegular()
+				} else {
+					content, err := dir.ReadFile(v.Path)
+					result.Passed = err == nil && strings.Contains(string(content), v.Value)
+				}
+				dir.Close()
+			}
 		case "git_diff", "session_state", "trace_field", "tool_sequence", "memory_recall", "skill_output", "channel_response", "checkpoint_resume":
-			result.Passed = strings.Contains(output, v.Value)
+			result.Passed = evidence != nil && evidence.matches(v, output)
+			if evidence == nil {
+				result.Message = "no behavioral evidence"
+			}
 		default:
 			result.Passed = false
 			result.Message = "unknown verifier"
@@ -186,7 +238,20 @@ func WriteReport(root string, report Report) (string, error) {
 		if !result.Passed {
 			mark = "❌"
 		}
-		fmt.Fprintf(&md, "- %s %s (%s)\n", mark, result.ID, result.Category)
+		cost := ""
+		if result.Evidence != nil && len(result.Evidence.Turns) > 0 {
+			total := 0
+			estimated := false
+			for _, t := range result.Evidence.Turns {
+				total += t.Usage.TotalTokens
+				estimated = estimated || t.Usage.Estimated
+			}
+			cost = fmt.Sprintf(", %d tokens", total)
+			if estimated {
+				cost += " (includes estimates)"
+			}
+		}
+		fmt.Fprintf(&md, "- %s %s (%s, %s, %d ms%s)\n", mark, result.ID, result.Category, result.Source, result.DurationMS, cost)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "report.md"), []byte(md.String()), 0o644); err != nil {
 		return "", err

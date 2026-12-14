@@ -149,11 +149,12 @@ func (ch *WebUIChannel) handleCommandQueue(w http.ResponseWriter, r *http.Reques
 		writeError(w, 400, chatResponse{Error: "无效的命令、操作 ID 或回合 ID"})
 		return
 	}
-	svc, info, err := ch.resolveService(req.Workspace)
+	svc, info, releaseWorkspace, err := ch.resolveService(r.Context(), req.Workspace)
 	if err != nil {
-		writeError(w, 404, chatResponse{Error: "workspace not found"})
+		writeWorkspaceError(w, err)
 		return
 	}
+	defer releaseWorkspace()
 	reg := svc.webTurns
 	// A brand-new chat may receive input before its first turn announces
 	// the session ID. Wait for that particular parent, never another chat.

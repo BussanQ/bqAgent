@@ -25,7 +25,7 @@ func TestNewServiceStoresSessionsInGlobalAgentDirectory(t *testing.T) {
 	}
 }
 
-func TestNewServiceMaintainsExistingCompactSessions(t *testing.T) {
+func TestNewServicePreservesFullTranscripts(t *testing.T) {
 	root := t.TempDir()
 	fullStore := session.NewStore(root, session.Options{TranscriptMode: session.TranscriptModeFull, OutputMaxBytes: session.DefaultOutputMaxBytes})
 	savedSession, err := fullStore.Create(session.CreateOptions{Task: "legacy"})
@@ -48,7 +48,36 @@ func TestNewServiceMaintainsExistingCompactSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(messages) != 1 || messages[0]["content"] != "compact summary" {
+	if len(messages) != 1 || messages[0]["content"] != "legacy raw result" {
 		t.Fatalf("maintained messages = %#v", messages)
 	}
+}
+
+func TestNewServiceDefersAllSessionMaintenance(t *testing.T) {
+	root := t.TempDir()
+	store := session.NewStore(root)
+	var existing []*session.Session
+	for range 12 {
+		s, err := store.Create(session.CreateOptions{Chat: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkCompleted(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(s.WorkingMessagesPath(), []byte("{\"role\":\"user\",\"content\":\"pending\"}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		existing = append(existing, s)
+	}
+	_ = NewService(ServiceOptions{WorkspaceRoot: root})
+	for _, s := range existing {
+		if _, err := os.Stat(s.WorkingMessagesPath()); err != nil {
+			t.Fatal("snapshot changed on startup", err)
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(s.Dir()), "."+s.ID()+".writer.lock")); !os.IsNotExist(err) {
+			t.Fatal("unexpected startup lease", err)
+		}
+	}
+	t.Logf("%d existing sessions, 0 writer locks or migrations on startup", len(existing))
 }

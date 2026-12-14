@@ -18,11 +18,12 @@ func (channel *WebUIChannel) handleAgentModels(w http.ResponseWriter, r *http.Re
 		return
 	}
 	query := r.URL.Query()
-	svc, _, err := channel.resolveService(query.Get("workspace_id"))
+	svc, _, releaseWorkspace, err := channel.resolveService(r.Context(), query.Get("workspace_id"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, chatResponse{Error: "workspace not found"})
+		writeWorkspaceError(w, err)
 		return
 	}
+	defer releaseWorkspace()
 	id := query.Get("session_id")
 	if id != "" {
 		id, err = session.CanonicalID(id)

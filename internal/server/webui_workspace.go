@@ -78,11 +78,12 @@ func (channel *WebUIChannel) handleWorkspaceList(writer http.ResponseWriter, req
 		writeError(writer, http.StatusServiceUnavailable, chatResponse{Error: "service is unavailable"})
 		return
 	}
-	service, _, err := channel.resolveService(request.URL.Query().Get("workspace_id"))
+	service, _, releaseWorkspace, err := channel.resolveService(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: "workspace not found"})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 
 	relative, err := normalizeWebUIWorkspacePath(request.URL.Query().Get("path"))
 	if err != nil {
@@ -199,11 +200,12 @@ func (channel *WebUIChannel) handleWorkspacePreview(writer http.ResponseWriter, 
 		writeError(writer, http.StatusServiceUnavailable, chatResponse{Error: "service is unavailable"})
 		return
 	}
-	service, _, err := channel.resolveService(request.URL.Query().Get("workspace_id"))
+	service, _, releaseWorkspace, err := channel.resolveService(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: "workspace not found"})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 
 	relative, err := normalizeWebUIWorkspacePath(request.URL.Query().Get("path"))
 	if err != nil {

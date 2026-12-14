@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"bqagent/internal/atomicfile"
@@ -31,27 +32,31 @@ const (
 	StatusFailed    Status = "failed"
 )
 
+const StorageVersion = 1
+
 type Meta struct {
-	CreatedVia          string        `json:"created_via,omitempty"`
-	ForkedFrom          *ForkOrigin   `json:"forked_from,omitempty"`
-	LastTurnOutcome     *turn.Outcome `json:"last_turn_outcome,omitempty"`
-	FastMode            bool          `json:"fast_mode,omitempty"`
-	ID                  string        `json:"id"`
-	WorkspaceRoot       string        `json:"workspace_root"`
-	Task                string        `json:"task,omitempty"`
-	Background          bool          `json:"background,omitempty"`
-	Chat                bool          `json:"chat,omitempty"`
-	Status              Status        `json:"status"`
-	CreatedAt           time.Time     `json:"created_at"`
-	UpdatedAt           time.Time     `json:"updated_at"`
-	LastError           string        `json:"last_error,omitempty"`
-	LastRunID           string        `json:"last_run_id,omitempty"`
-	CurrentModel        string        `json:"current_model,omitempty"`
-	CurrentMode         string        `json:"current_mode,omitempty"`
-	ConversationType    string        `json:"conversation_type,omitempty"`
-	PromptSchemaVersion int           `json:"prompt_schema_version,omitempty"`
-	PromptStableHash    string        `json:"prompt_stable_hash,omitempty"`
-	PromptMessageCount  int           `json:"prompt_message_count,omitempty"`
+	StorageVersion      int            `json:"storage_version,omitempty"`
+	TranscriptMode      TranscriptMode `json:"transcript_mode,omitempty"`
+	CreatedVia          string         `json:"created_via,omitempty"`
+	ForkedFrom          *ForkOrigin    `json:"forked_from,omitempty"`
+	LastTurnOutcome     *turn.Outcome  `json:"last_turn_outcome,omitempty"`
+	FastMode            bool           `json:"fast_mode,omitempty"`
+	ID                  string         `json:"id"`
+	WorkspaceRoot       string         `json:"workspace_root"`
+	Task                string         `json:"task,omitempty"`
+	Background          bool           `json:"background,omitempty"`
+	Chat                bool           `json:"chat,omitempty"`
+	Status              Status         `json:"status"`
+	CreatedAt           time.Time      `json:"created_at"`
+	UpdatedAt           time.Time      `json:"updated_at"`
+	LastError           string         `json:"last_error,omitempty"`
+	LastRunID           string         `json:"last_run_id,omitempty"`
+	CurrentModel        string         `json:"current_model,omitempty"`
+	CurrentMode         string         `json:"current_mode,omitempty"`
+	ConversationType    string         `json:"conversation_type,omitempty"`
+	PromptSchemaVersion int            `json:"prompt_schema_version,omitempty"`
+	PromptStableHash    string         `json:"prompt_stable_hash,omitempty"`
+	PromptMessageCount  int            `json:"prompt_message_count,omitempty"`
 }
 
 type Store struct {
@@ -159,7 +164,7 @@ func (s *Store) Create(options CreateOptions) (*Session, error) {
 	session := &Session{
 		store: s,
 		dir:   dir,
-		meta: Meta{
+		meta: Meta{StorageVersion: StorageVersion, TranscriptMode: s.options.TranscriptMode,
 			ID:               id,
 			WorkspaceRoot:    s.workspaceRoot,
 			Task:             options.Task,
@@ -223,6 +228,26 @@ func (s *Store) Open(id string) (*Session, error) {
 	if err := saved.RefreshContexts(); err != nil {
 		return nil, err
 	}
+	// Two legacy files can be either a full audit log plus its snapshot
+	// or a compact session awaiting migration. Preserve both when ambiguous.
+	if meta.StorageVersion < 0 || meta.StorageVersion > StorageVersion {
+		return nil, fmt.Errorf("unsupported session storage version %d", meta.StorageVersion)
+	}
+	switch meta.TranscriptMode {
+	case "":
+		saved.meta.TranscriptMode = s.options.TranscriptMode
+		for i := saved.ContextNumber(); i >= 0; i-- {
+			epoch, _ := saved.ContextAt(i)
+			if _, statErr := os.Lstat(epoch.WorkingMessagesPath()); !os.IsNotExist(statErr) {
+				saved.meta.TranscriptMode = TranscriptModeFull
+				break
+			}
+		}
+	case TranscriptModeCompact, TranscriptModeFull:
+	default:
+		return nil, fmt.Errorf("unknown session transcript mode %q", meta.TranscriptMode)
+	}
+	saved.meta.StorageVersion = StorageVersion
 	return saved, nil
 }
 
@@ -320,15 +345,19 @@ func (session *Session) WorkingMessagesPath() string {
 }
 
 func (session *Session) TranscriptMode() TranscriptMode {
-	return session.store.options.TranscriptMode
+	return session.meta.TranscriptMode
 }
 
 func (session *Session) LoadMessages() ([]map[string]any, error) {
-	return readMessagesJSONL(session.MessagesPath())
+	path := session.MessagesPath()
+	mu := jsonlMutex(path)
+	mu.Lock()
+	defer mu.Unlock()
+	return readMessagesWithOffsets(path, nil, false)
 }
 
 func (session *Session) LoadWorkingMessages() ([]map[string]any, error) {
-	if session.store.options.TranscriptMode == TranscriptModeCompact {
+	if session.TranscriptMode() == TranscriptModeCompact {
 		messages, _, err := session.LoadResumableMessages()
 		return messages, err
 	}
@@ -346,28 +375,35 @@ func (session *Session) loadSeparateWorkingMessages() ([]map[string]any, error) 
 // messages.jsonl file. A missing transcript is represented as an empty file;
 // this allows a checkpoint made before the first message to be identified too.
 func (session *Session) LoadTranscriptProvenance() (TranscriptProvenance, error) {
-	content, err := os.ReadFile(session.MessagesPath())
-	if os.IsNotExist(err) {
-		content = nil
-	} else if err != nil {
-		return TranscriptProvenance{}, err
-	}
-
-	provenance := TranscriptProvenance{
-		SHA256: fmt.Sprintf("%x", sha256.Sum256(content)),
-		Size:   int64(len(content)),
-	}
-	if info, statErr := os.Stat(session.MessagesPath()); statErr == nil {
+	h := sha256.New()
+	var provenance TranscriptProvenance
+	file, err := os.Open(session.MessagesPath())
+	if err == nil {
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return provenance, err
+		}
 		provenance.ModTime = info.ModTime()
-	} else if !os.IsNotExist(statErr) {
-		return TranscriptProvenance{}, statErr
+		provenance.Size, err = io.Copy(h, file)
+		if err != nil {
+			return provenance, err
+		}
+		if provenance.Size != info.Size() {
+			return provenance, ErrContextBusy
+		}
+	} else if !os.IsNotExist(err) {
+		return provenance, err
 	}
+	provenance.SHA256 = hex.EncodeToString(h.Sum(nil))
 	return provenance, nil
 }
 
+// LoadResumableMessages may repair a damaged tail and migrate a known
+// compact pair. Callers resuming a shared session must own its writer lease.
 func (session *Session) LoadResumableMessages() ([]map[string]any, bool, error) {
 	messages, usingWorking, err := session.loadResumableMessages()
-	if err != nil || session.store.options.TranscriptMode != TranscriptModeCompact {
+	if err != nil || session.TranscriptMode() != TranscriptModeCompact {
 		return messages, usingWorking, err
 	}
 	if _, err := os.Stat(session.WorkingMessagesPath()); os.IsNotExist(err) {
@@ -397,7 +433,7 @@ func (session *Session) loadResumableMessages() ([]map[string]any, bool, error) 
 			return messages, true, nil
 		}
 		if messageErr == nil {
-			fallback, fallbackErr := session.LoadMessages()
+			fallback, fallbackErr := readMessagesJSONL(session.MessagesPath())
 			if fallbackErr == nil {
 				return fallback, false, nil
 			}
@@ -406,7 +442,7 @@ func (session *Session) loadResumableMessages() ([]map[string]any, bool, error) 
 		return nil, true, err
 	}
 	if messageErr == nil {
-		messages, err := session.LoadMessages()
+		messages, err := readMessagesJSONL(session.MessagesPath())
 		if err == nil {
 			return messages, false, nil
 		}
@@ -431,7 +467,7 @@ func (session *Session) SaveWorkingMessages(messages []map[string]any) error {
 	if err := privatefile.MkdirAll(session.Dir()); err != nil {
 		return err
 	}
-	if session.store.options.TranscriptMode == TranscriptModeCompact {
+	if session.TranscriptMode() == TranscriptModeCompact {
 		if err := writeMessagesJSONL(session.MessagesPath(), messages); err != nil {
 			return err
 		}
@@ -574,42 +610,69 @@ func (session *Session) TrimOutputLog() error {
 	return writeFileAtomic(session.OutputPath(), tail, privatefile.FileMode)
 }
 
+type maintenanceRun struct {
+	done   chan struct{}
+	errors []error
+}
+
+var maintenanceByWorkspace sync.Map
+
+// Maintenance is optional. Multiple callers requesting the same workspace
+// and retention policy share a scan, and busy sessions are left untouched.
 func (s *Store) MaintainExistingSessions() []error {
 	if s == nil || s.options.TranscriptMode != TranscriptModeCompact {
 		return nil
 	}
+	key := struct {
+		root, agent string
+		limit       int64
+	}{s.workspaceRoot, s.agentDir, s.options.OutputMaxBytes}
+	run := &maintenanceRun{done: make(chan struct{})}
+	if current, ok := maintenanceByWorkspace.LoadOrStore(key, run); ok {
+		running := current.(*maintenanceRun)
+		<-running.done
+		return append([]error(nil), running.errors...)
+	}
+	defer close(run.done)
+	defer maintenanceByWorkspace.Delete(key)
+	run.errors = s.maintainExisting()
+	return append([]error(nil), run.errors...)
+}
+
+func (s *Store) maintainExisting() []error {
 	ids, err := s.sessionIDs()
 	if err != nil {
 		return []error{err}
 	}
 	errorsFound := make([]error, 0)
 	for _, id := range ids {
-		saved, openErr := s.Open(id)
-		if openErr != nil {
-			if errors.Is(openErr, ErrWorkspaceMismatch) {
-				continue
-			}
-			errorsFound = append(errorsFound, fmt.Errorf("session %s: %w", id, openErr))
-			continue
-		}
-		if saved.Meta().Status == StatusRunning {
-			continue
-		}
-		_, loadErr := saved.loadSeparateWorkingMessages()
-		if loadErr == nil {
-			// Select by freshness, just like resume; an interrupted turn may
-			// have newer messages than the legacy working snapshot.
-			if _, _, migrateErr := saved.LoadResumableMessages(); migrateErr != nil {
-				errorsFound = append(errorsFound, fmt.Errorf("session %s migrate compact transcript: %w", id, migrateErr))
-			}
-		} else if loadErr != nil && !os.IsNotExist(loadErr) {
-			errorsFound = append(errorsFound, fmt.Errorf("session %s load working messages: %w", id, loadErr))
-		}
-		if trimErr := saved.TrimOutputLog(); trimErr != nil {
-			errorsFound = append(errorsFound, fmt.Errorf("session %s trim output: %w", id, trimErr))
+		if err := s.maintain(id); err != nil && !errors.Is(err, ErrWorkspaceMismatch) && !errors.Is(err, ErrContextBusy) && !errors.Is(err, ErrRewindPending) {
+			errorsFound = append(errorsFound, fmt.Errorf("session %s: %w", id, err))
 		}
 	}
 	return errorsFound
+}
+
+func (s *Store) maintain(id string) error {
+	saved, release, err := s.OpenForWrite(id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if saved.Meta().Status == StatusRunning || saved.TranscriptMode() != TranscriptModeCompact {
+		return nil
+	}
+	if _, err = os.Stat(saved.WorkingMessagesPath()); err == nil {
+		if _, err = saved.loadSeparateWorkingMessages(); err != nil {
+			return err
+		}
+		if _, _, err = saved.LoadResumableMessages(); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return saved.TrimOutputLog()
 }
 
 func (session *Session) MarkRunning() error {
@@ -713,4 +776,13 @@ func newSessionID() (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102T150405Z"), hex.EncodeToString(random)), nil
+}
+
+// RecordCandidate stores audit-only rows in full mode. Records.Add excludes
+// them from both conversation history and resumable model input.
+func (session *Session) RecordCandidate(row map[string]any) error {
+	if session.TranscriptMode() != TranscriptModeFull {
+		return nil
+	}
+	return session.RecordMessage(row)
 }

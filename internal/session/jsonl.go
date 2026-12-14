@@ -117,34 +117,60 @@ func readMessagesJSONL(path string) ([]map[string]any, error) {
 }
 
 func readMessagesJSONLUnlocked(path string) ([]map[string]any, error) {
-	return readMessagesWithOffsets(path, nil)
+	return readMessagesWithOffsets(path, nil, true)
 }
 
-func readMessagesWithOffsets(path string, offsets *[]int64) ([]map[string]any, error) {
-	content, err := os.ReadFile(path)
+// A history reader may observe another process halfway through an append.
+// Only a writer resuming or appending a journal can repair its final record.
+func readMessagesWithOffsets(path string, offsets *[]int64, repair bool) ([]map[string]any, error) {
+	file, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	defer file.Close()
+	version, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(io.LimitReader(file, version.Size()))
 	var records transcript.Records
-	for offset, line := 0, 1; offset < len(content); line++ {
-		end := bytes.IndexByte(content[offset:], '\n')
-		terminated := end >= 0
-		if terminated {
-			end += offset
-		} else {
-			end = len(content)
+	var offset int64
+	for line := 1; offset < version.Size(); line++ {
+		raw, readErr := reader.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return nil, readErr
 		}
-		raw := content[offset:end]
+		if len(raw) == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
 		var message map[string]any
 		if err := json.Unmarshal(raw, &message); err != nil {
 			var partial any
 			decodeErr := json.NewDecoder(bytes.NewReader(raw)).Decode(&partial)
-			if !terminated && len(bytes.TrimSpace(raw)) > 0 && errors.Is(decodeErr, io.ErrUnexpectedEOF) {
-				if err := preserveIncompleteTail(path, content, offset); err != nil {
-					return nil, err
+			if readErr == io.EOF && len(bytes.TrimSpace(raw)) > 0 && errors.Is(decodeErr, io.ErrUnexpectedEOF) {
+				if repair {
+					// Recheck the file before recovering the prefix. A stale
+					// reader must never publish over an intervening replacement.
+					current, err := os.Stat(path)
+					if err != nil {
+						return nil, err
+					}
+					if !sameTranscriptVersion(version, current) {
+						return nil, ErrContextBusy
+					}
+					content, err := os.ReadFile(path)
+					if err != nil {
+						return nil, err
+					}
+					if int64(len(content)) != version.Size() || !bytes.Equal(content[offset:], raw) {
+						return nil, ErrContextBusy
+					}
+					if err := preserveIncompleteTail(path, content, int(offset)); err != nil {
+						return nil, err
+					}
 				}
 				break
 			}
@@ -152,16 +178,66 @@ func readMessagesWithOffsets(path string, offsets *[]int64) ([]map[string]any, e
 		}
 		position := int64(-1)
 		if offsets != nil {
-			position = int64(offset)
+			position = offset
 		}
 		records.Add(message, position)
-		offset = end + 1
+		offset += int64(len(raw))
 	}
 	messages, positions := records.Messages()
 	if offsets != nil {
 		*offsets = positions
 	}
 	return messages, nil
+}
+
+func sameTranscriptVersion(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+// VisitMessagesFrom scans one fixed file version without retaining the prefix.
+// Offsets refer to the original bytes, including when the view starts mid-file.
+// A failed scan never repairs a transcript. The writer owns recovery.
+func (s *Session) VisitMessagesFrom(version os.FileInfo, start int64, visit func(map[string]any, int64) error) error {
+	// The descriptor pins replacements. The bounded reader and final stat
+	// detect concurrent writes without holding a shard lock across callbacks.
+	path := s.MessagesPath()
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	check := func() error {
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if start < 0 || start > info.Size() || !sameTranscriptVersion(info, version) {
+			return errors.New("transcript changed during history read")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, start, version.Size()-start), 64<<10)
+	for offset := start; offset < version.Size(); {
+		raw, err := reader.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if len(raw) == 0 {
+			return io.ErrUnexpectedEOF
+		}
+		var row map[string]any
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return err
+		}
+		if err := visit(row, offset); err != nil {
+			return err
+		}
+		offset += int64(len(raw))
+	}
+	return check()
 }
 
 // LoadIndexedMessages lets the WebUI load one attachment from its containing
@@ -173,7 +249,7 @@ func (s *Session) LoadIndexedMessages() ([]map[string]any, []int64, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	var offsets []int64
-	messages, err := readMessagesWithOffsets(path, &offsets)
+	messages, err := readMessagesWithOffsets(path, &offsets, false)
 	if err != nil {
 		return nil, nil, err
 	}

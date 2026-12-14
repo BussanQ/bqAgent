@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"bqagent/internal/agent"
+	appruntime "bqagent/internal/runtime"
 	"bqagent/internal/tools"
 )
 
@@ -112,10 +113,10 @@ func TestAskModeExposesOnlyReadOnlyTools(t *testing.T) {
 			t.Errorf("mutating tool %q was exposed in ask mode", name)
 		}
 	}
-	if len(gotNames) != len(askModeReadOnlyTools) {
+	if len(gotNames) != 5 {
 		t.Fatalf("exposed tools in ask mode = %#v, want only read-only tools", gotNames)
 	}
-	_, filteredFunctions := toolsetForChatMode(ChatModeAsk, catalog.Definitions(), catalog.Registry())
+	_, filteredFunctions := appruntime.ToolsForMode(true, catalog.Definitions(), catalog.Registry())
 	for _, name := range []string{"bash", "bash_wait", "bash_kill", "write_file", "edit_file"} {
 		if _, ok := filteredFunctions[name]; ok {
 			t.Errorf("mutating function %q remained executable in ask mode", name)

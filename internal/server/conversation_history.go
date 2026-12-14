@@ -126,11 +126,12 @@ func (handler *handler) handleConversations(writer http.ResponseWriter, request 
 		writeError(writer, http.StatusMethodNotAllowed, chatResponse{Error: "method not allowed"})
 		return
 	}
-	service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
 		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
 		return
 	}
+	defer releaseWorkspace()
 	metas, err := service.store.List(0)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, chatResponse{Error: err.Error()})
@@ -160,11 +161,12 @@ func (handler *handler) handleConversations(writer http.ResponseWriter, request 
 
 func (handler *handler) handleConversationHistory(writer http.ResponseWriter, request *http.Request) {
 	id := strings.Trim(strings.TrimPrefix(request.URL.Path, "/api/v1/webui/conversations/"), "/")
-	service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
 		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
 		return
 	}
+	defer releaseWorkspace()
 	if request.URL.Query().Has("image") {
 		serveConversationImage(writer, request, service, id)
 		return
@@ -314,17 +316,13 @@ func (service *Service) conversationHistory(id string, maxBytes int, includeImag
 	if err != nil {
 		return ConversationHistory{}, err
 	}
-	var messages []map[string]any
-	var offsets []int64
-	if includeImageRefs {
-		messages, offsets, err = saved.LoadIndexedMessages()
-	} else {
-		messages, err = saved.LoadMessages()
-	}
+	messages, offsets, omitted, err := service.loadHistoryWindow(saved, maxBytes, includeImageRefs, false)
 	if err != nil {
 		return ConversationHistory{}, conversationHistoryLoadError{err: fmt.Errorf("load conversation history: %w", err)}
 	}
-	return service.projectConversationHistory(saved, messages, offsets, maxBytes, includeImageRefs, nil)
+	history, err := service.projectConversationHistory(saved, messages, offsets, maxBytes, includeImageRefs, nil)
+	history.Omitted += omitted
+	return history, err
 }
 
 func (service *Service) projectConversationHistory(saved *session.Session, messages []map[string]any, offsets []int64, maxBytes int, includeImageRefs bool, snapshot *webTurn) (ConversationHistory, error) {
@@ -333,25 +331,6 @@ func (service *Service) projectConversationHistory(saved *session.Session, messa
 	var cutoff time.Time
 	if snapshot != nil {
 		cutoff = snapshot.baseAt
-	}
-	filtered := []ConversationHistoryMessage{}
-	for i := 0; i < saved.ContextNumber(); i++ {
-		if saved.BoundaryAfter(i).RewindTo != "" {
-			continue
-		}
-		previous, _ := saved.ContextAt(i)
-		var rows []map[string]any
-		var positions []int64
-		if includeImageRefs {
-			rows, positions, err = previous.LoadIndexedMessages()
-		} else {
-			rows, err = previous.LoadMessages()
-		}
-		if err != nil {
-			return ConversationHistory{}, conversationHistoryLoadError{err: err}
-		}
-		filtered = append(filtered, service.withQueueHandoffs(previous, projectContextMessages(previous, rows, positions, includeImageRefs), cutoff, false)...)
-		filtered = append(filtered, ConversationHistoryMessage{Role: "assistant", Kind: "context_clear", Content: "上下文已清空"})
 	}
 	current := projectContextMessages(saved, messages, offsets, includeImageRefs)
 	if includeImageRefs && conversationType != ConversationTypeGroup && storedChatMode(saved.Meta().CurrentMode) == ChatModeRun {
@@ -368,7 +347,40 @@ func (service *Service) projectConversationHistory(saved *session.Session, messa
 			annotateRewindTargets(saved, messages, current, active)
 		}
 	}
-	filtered = append(filtered, service.withQueueHandoffs(saved, current, cutoff, snapshot == nil)...)
+	current = service.withQueueHandoffs(saved, current, cutoff, snapshot == nil)
+	remaining := maxBytes
+	if maxBytes > 0 {
+		remaining -= historyBytes(current)
+	}
+	chunks := [][]ConversationHistoryMessage{current}
+	omitted := 0
+	for i := saved.ContextNumber() - 1; i >= 0; i-- {
+		if saved.BoundaryAfter(i).RewindTo != "" {
+			continue
+		}
+		previous, _ := saved.ContextAt(i)
+		boundary := ConversationHistoryMessage{Role: "assistant", Kind: "context_clear", Content: "上下文已清空"}
+		budget := 0
+		if maxBytes > 0 {
+			remaining -= historyMessageBytes(boundary)
+			budget = max(0, remaining)
+		}
+		rows, positions, dropped, loadErr := service.loadHistoryWindow(previous, budget, includeImageRefs, maxBytes > 0 && remaining <= 0)
+		if loadErr != nil {
+			return ConversationHistory{}, conversationHistoryLoadError{err: loadErr}
+		}
+		omitted += dropped
+		prior := service.withQueueHandoffs(previous, projectContextMessages(previous, rows, positions, includeImageRefs), cutoff, false)
+		if maxBytes > 0 {
+			remaining -= historyBytes(prior)
+		}
+		chunks = append(chunks, append(prior, boundary))
+	}
+	filtered := current
+	if len(chunks) > 1 {
+		slices.Reverse(chunks)
+		filtered = slices.Concat(chunks...)
+	}
 	var task *taskstate.State
 	if service.taskToolEnabled {
 		task, err = saved.LoadTaskState()
@@ -376,7 +388,7 @@ func (service *Service) projectConversationHistory(saved *session.Session, messa
 			return ConversationHistory{}, conversationHistoryLoadError{err: fmt.Errorf("load conversation task: %w", err)}
 		}
 	}
-	result := ConversationHistory{createdViaWebUI: isWebUIChat(saved.Meta()), ForkedFrom: saved.Meta().ForkedFrom, ID: saved.ID(), ContextNumber: saved.ContextNumber(), Title: saved.Meta().Task, Mode: storedChatMode(saved.Meta().CurrentMode), ConversationType: conversationType, Task: task, Messages: filtered}
+	result := ConversationHistory{Omitted: omitted, createdViaWebUI: isWebUIChat(saved.Meta()), ForkedFrom: saved.Meta().ForkedFrom, ID: saved.ID(), ContextNumber: saved.ContextNumber(), Title: saved.Meta().Task, Mode: storedChatMode(saved.Meta().CurrentMode), ConversationType: conversationType, Task: task, Messages: filtered}
 	if includeImageRefs && snapshot == nil && saved.ContextNumber() > 0 {
 		epoch := saved.ContextNumber() - 1
 		if b := saved.BoundaryAfter(epoch); b.RewindTo != "" {
@@ -404,9 +416,9 @@ func (service *Service) projectConversationHistory(saved *session.Session, messa
 		if used+size > maxBytes {
 			if len(selected) == 0 {
 				selected = append(selected, truncateHistoryMessage(message, maxBytes))
-				result.Omitted = index
+				result.Omitted += index
 			} else {
-				result.Omitted = index + 1
+				result.Omitted += index + 1
 			}
 			break
 		}
@@ -888,6 +900,7 @@ func (handler *handler) deleteConversation(writer http.ResponseWriter, service *
 	}
 	service.webTurns.releaseQueue(canonicalID)
 	_ = os.Remove(filepath.Join(filepath.Dir(saved.Dir()), queueLockName(saved)))
+	_ = os.Remove(filepath.Join(filepath.Dir(saved.Dir()), "."+saved.ID()+".writer.lock"))
 	_ = gate.Close()
 	_ = os.Remove(gate.Name())
 	writeJSON(writer, http.StatusOK, map[string]any{"deleted": true, "id": canonicalID})

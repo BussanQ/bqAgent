@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"bqagent/internal/tools"
+	"bqagent/internal/transcript"
+	"bqagent/internal/turn"
 )
 
 func TestRecoverConcatenatedBashCalls(t *testing.T) {
@@ -392,8 +394,17 @@ func TestRunCompletesRecoveredBatchBeforeLoopCheckpoint(t *testing.T) {
 			if err != nil || executions != 6 || len(client.messages) != 2 || len(client.definitions[1]) != 0 {
 				t.Fatalf("batch did not finish before checkpoint: executions=%d, requests=%d, err=%v", executions, len(client.messages), err)
 			}
-			calls := messageToolCalls(recorder.recorded[1])
+			// RunConversationTurn receives an already recorded user input.
+			// Check each projection's calls against the persisted assistant row.
+			calls := messageToolCalls(recorder.recorded[0])
 			for _, messages := range [][]map[string]any{history, recorder.recorded, client.messages[1]} {
+				var projected []ToolCall
+				for _, message := range messages {
+					projected = append(projected, messageToolCalls(message)...)
+				}
+				if !slices.Equal(calls, projected) {
+					t.Fatalf("tool calls changed: %v vs %v", calls, projected)
+				}
 				results := extractToolMessages(messages)
 				if len(calls) != 6 || len(results) != 6 {
 					t.Fatalf("missing call/result pairs: %#v", messages)
@@ -433,6 +444,70 @@ func TestRunStopsRepeatedInvalidArgumentsWithoutStageProtection(t *testing.T) {
 					t.Fatalf("missing loop stop reason: %#v", lastRequest)
 				}
 			})
+		}
+	}
+}
+
+func TestTruncatedToolRecoveryRecordsOneStop(t *testing.T) {
+	c := &stubClient{}
+	for i := 0; i <= maxTruncatedToolRecoveries; i++ {
+		c.responses = append(c.responses, AssistantMessage{Completion: CompletionState{OutputTruncated: true}, ToolCalls: []ToolCall{{ID: fmt.Sprint(i), Function: FunctionCall{Name: "grep", Arguments: "{"}}}})
+	}
+	rec := &capturingRecorder{}
+	result, err := NewWithOptions(c, "test", Options{Recorder: rec}).RunTurn(t.Context(), []map[string]any{{"role": "user", "content": "search"}}, maxTruncatedToolRecoveries+2)
+	if err != nil || result.Reply != truncatedToolRecoveryStoppedMessage {
+		t.Fatal(result.Reply, err)
+	}
+	for _, rows := range [][]map[string]any{result.Messages, rec.recorded} {
+		count := 0
+		for _, row := range rows {
+			if row["role"] == "assistant" && row["content"] == result.Reply {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatal(count, rows)
+		}
+	}
+}
+
+type deliveryAuditRecorder struct{ capturingRecorder }
+
+func (r *deliveryAuditRecorder) RecordCandidate(row map[string]any) error {
+	return r.RecordMessage(row)
+}
+func TestQueuedDuringReviewRecordsOnlyOneDelivery(t *testing.T) {
+	for _, kind := range []turn.InputKind{turn.Steering, turn.FollowUp} {
+		q := &turn.InputQueue{}
+		rec := &deliveryAuditRecorder{}
+		queued := false
+		client := &reviewStreamClient{stubClient: stubClient{responses: []AssistantMessage{{Content: "标题\n甲\n乙"}, {Content: "新标题\n甲\n乙"}}}, review: func(_ context.Context, onChunk func(string)) (AssistantMessage, error) {
+			if !queued {
+				queued = true
+				if err := q.Add(turn.Input{Kind: kind, Text: "修改标题"}); err != nil {
+					return AssistantMessage{}, err
+				}
+			}
+			onChunk(`{"checks":[{"id":1,"pass":true,"basis":"有标题","source":"draft","evidence":"标题"},{"id":2,"pass":true,"basis":"两段","source":"draft","evidence":"甲 乙"}]}`)
+			return AssistantMessage{}, nil
+		}}
+		result, err := NewWithOptions(client, "test", Options{Recorder: rec}).RunTurn(turn.WithInputQueue(t.Context(), q), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 4)
+		if err != nil || !queued || result.Reply != "新标题\n甲\n乙" {
+			t.Fatal(kind, result, err)
+		}
+		for _, rows := range [][]map[string]any{result.Messages, rec.recorded} {
+			deliveries, comments := 0, 0
+			for _, row := range rows {
+				if row[transcript.DeliveryKey] != nil {
+					deliveries++
+				}
+				if row["phase"] == "commentary" {
+					comments++
+				}
+			}
+			if deliveries != 1 || comments != 1 {
+				t.Fatal(kind, rows)
+			}
 		}
 	}
 }

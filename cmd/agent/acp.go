@@ -57,6 +57,7 @@ func (backend *acpBackend) Open(ctx context.Context, cwd, id string) (acp.Conver
 	ws.GlobalAgentDir = globalAgentDirFromEnv(backend.getenv)
 	getenv := appruntime.MergeEnv(backend.getenv, appruntime.LoadDotEnv(ws.Root))
 	options := session.DefaultOptions()
+	options.TranscriptMode = session.NormalizeTranscriptMode(getenv("SESSION_TRANSCRIPT_MODE"))
 	options.AgentDir = ws.AgentDir()
 	store := session.NewStore(ws.Root, options)
 	var saved *session.Session
@@ -144,10 +145,11 @@ func (conversation *acpConversation) SetModel(ctx context.Context, id string) er
 	}
 	for _, model := range conversation.Models().AvailableModels {
 		if model.ModelID == id {
-			saved, err := conversation.store.Open(conversation.id)
+			saved, release, err := conversation.store.OpenForWrite(conversation.id)
 			if err != nil {
 				return err
 			}
+			defer release()
 			return saved.SetCurrentModel(id)
 		}
 	}

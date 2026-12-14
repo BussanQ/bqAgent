@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"bqagent/internal/extagent"
+	"bqagent/internal/privatefile"
 	"bqagent/internal/safepath"
 	apptrace "bqagent/internal/trace"
 )
@@ -43,33 +44,39 @@ type Budget struct {
 }
 
 type Task struct {
-	ID                string              `json:"id"`
-	ParentSessionID   string              `json:"parent_session_id"`
-	ParentTurnID      string              `json:"parent_turn_id,omitempty"`
-	ParentRunID       string              `json:"parent_run_id,omitempty"`
-	RunID             string              `json:"run_id,omitempty"`
-	ExecutionID       string              `json:"execution_id,omitempty"`
-	LeaseID           string              `json:"lease_id,omitempty"`
-	Agent             extagent.AgentName  `json:"agent"`
-	Prompt            string              `json:"prompt"`
-	FollowUps         []string            `json:"follow_ups,omitempty"`
-	Status            Status              `json:"status"`
-	Attempt           int                 `json:"attempt"`
-	Budget            Budget              `json:"budget"`
-	IncludeDirty      bool                `json:"include_dirty,omitempty"`
-	BaseCommit        string              `json:"base_commit,omitempty"`
-	HeadCommit        string              `json:"head_commit,omitempty"`
-	WorktreePath      string              `json:"worktree_path,omitempty"`
-	ExternalSessionID string              `json:"external_session_id,omitempty"`
-	PID               int                 `json:"pid,omitempty"`
-	Result            string              `json:"result,omitempty"`
-	Error             string              `json:"error,omitempty"`
-	DegradedResume    bool                `json:"degraded_resume,omitempty"`
-	CreatedAt         time.Time           `json:"created_at"`
-	StartedAt         *time.Time          `json:"started_at,omitempty"`
-	FinishedAt        *time.Time          `json:"finished_at,omitempty"`
-	HeartbeatAt       *time.Time          `json:"heartbeat_at,omitempty"`
-	Artifacts         []apptrace.Artifact `json:"artifacts,omitempty"`
+	FinalTree          string              `json:"final_tree,omitempty"`
+	BaseTree           string              `json:"base_tree,omitempty"`
+	PatchStatus        string              `json:"patch_status,omitempty"`
+	ChangedFiles       []string            `json:"changed_files,omitempty"`
+	AppliedAt          *time.Time          `json:"applied_at,omitempty"`
+	ExecutionSucceeded bool                `json:"execution_succeeded,omitempty"`
+	ID                 string              `json:"id"`
+	ParentSessionID    string              `json:"parent_session_id"`
+	ParentTurnID       string              `json:"parent_turn_id,omitempty"`
+	ParentRunID        string              `json:"parent_run_id,omitempty"`
+	RunID              string              `json:"run_id,omitempty"`
+	ExecutionID        string              `json:"execution_id,omitempty"`
+	LeaseID            string              `json:"lease_id,omitempty"`
+	Agent              extagent.AgentName  `json:"agent"`
+	Prompt             string              `json:"prompt"`
+	FollowUps          []string            `json:"follow_ups,omitempty"`
+	Status             Status              `json:"status"`
+	Attempt            int                 `json:"attempt"`
+	Budget             Budget              `json:"budget"`
+	IncludeDirty       bool                `json:"include_dirty,omitempty"`
+	BaseCommit         string              `json:"base_commit,omitempty"`
+	HeadCommit         string              `json:"head_commit,omitempty"`
+	WorktreePath       string              `json:"worktree_path,omitempty"`
+	ExternalSessionID  string              `json:"external_session_id,omitempty"`
+	PID                int                 `json:"pid,omitempty"`
+	Result             string              `json:"result,omitempty"`
+	Error              string              `json:"error,omitempty"`
+	DegradedResume     bool                `json:"degraded_resume,omitempty"`
+	CreatedAt          time.Time           `json:"created_at"`
+	StartedAt          *time.Time          `json:"started_at,omitempty"`
+	FinishedAt         *time.Time          `json:"finished_at,omitempty"`
+	HeartbeatAt        *time.Time          `json:"heartbeat_at,omitempty"`
+	Artifacts          []apptrace.Artifact `json:"artifacts,omitempty"`
 }
 
 type SpawnOptions struct {
@@ -629,7 +636,7 @@ func (m *Manager) run(parent context.Context, id, expectedLease string, acquire 
 	defer close(heartbeatStop)
 
 	if task.WorktreePath == "" {
-		if err := m.createWorktree(task, lease); err != nil {
+		if err := m.createWorktree(ctx, task, lease); err != nil {
 			m.finishFailed(id, lease, err, StatusRunning)
 			return err
 		}
@@ -647,23 +654,39 @@ func (m *Manager) run(parent context.Context, id, expectedLease string, acquire 
 	}
 
 	var response extagent.TurnResponse
-	for attempt := 0; attempt <= task.Budget.Retries; attempt++ {
-		_, updateErr := m.store.Update(id, lease, []Status{StatusRunning}, func(current *Task) error { current.Attempt = attempt + 1; return nil })
-		if updateErr != nil {
-			return nil
+	if task.ExecutionSucceeded && task.PatchStatus == "failed" {
+		response.Reply = task.Result
+		response.State.ExternalSessionID = task.ExternalSessionID
+		err = nil
+	} else {
+		for attempt := 0; attempt <= task.Budget.Retries; attempt++ {
+			_, updateErr := m.store.Update(id, lease, []Status{StatusRunning}, func(current *Task) error { current.Attempt = attempt + 1; return nil })
+			if updateErr != nil {
+				return nil
+			}
+			prompt := task.Prompt
+			if len(task.FollowUps) > 0 {
+				prompt = task.FollowUps[len(task.FollowUps)-1]
+			}
+			response, err = m.broker.SendTurn(ctx, extagent.TurnRequest{BQSessionID: task.ID, Agent: task.Agent, Prompt: prompt, CWD: task.WorktreePath})
+			if err == nil || ctx.Err() != nil || !transient(err) {
+				break
+			}
+			_ = m.store.Event(id, "retry", map[string]any{"attempt": attempt + 1, "error": err.Error()})
+			if attempt < task.Budget.Retries {
+				select {
+				case <-ctx.Done():
+					err = ctx.Err()
+				case <-time.After(time.Duration(attempt+1) * time.Second):
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
 		}
-		prompt := task.Prompt
-		if len(task.FollowUps) > 0 {
-			prompt = task.FollowUps[len(task.FollowUps)-1]
-		}
-		response, err = m.broker.SendTurn(ctx, extagent.TurnRequest{BQSessionID: task.ID, Agent: task.Agent, Prompt: prompt, CWD: task.WorktreePath})
-		if err == nil || ctx.Err() != nil || !transient(err) {
-			break
-		}
-		_ = m.store.Event(id, "retry", map[string]any{"attempt": attempt + 1, "error": err.Error()})
-		time.Sleep(time.Duration(attempt+1) * time.Second)
 	}
 	if err != nil {
+		cause := err
 		if errors.Is(ctx.Err(), context.Canceled) {
 			if current, loadErr := m.store.Load(id); loadErr == nil && current.Status == StatusCanceled {
 				if recorder != nil {
@@ -676,11 +699,14 @@ func (m *Manager) run(parent context.Context, id, expectedLease string, acquire 
 			err = m.finishFailed(id, lease, err, StatusRunning)
 		}
 		if recorder != nil {
-			_ = recorder.Finish("", err)
+			_ = recorder.Finish("", errors.Join(cause, err))
 		}
 		return err
 	}
 	if err := m.finishCompleted(id, lease, task, response); err != nil {
+		if recorder != nil {
+			_ = recorder.Finish("", err)
+		}
 		return err
 	}
 	if recorder != nil {
@@ -711,7 +737,9 @@ type completionFiles struct {
 	output     []byte
 	patch      []byte
 	artifacts  []byte
+	finalTree  string
 	headCommit string
+	changed    []string
 	metadata   []apptrace.Artifact
 }
 
@@ -723,22 +751,47 @@ func (m *Manager) finishCompleted(id, lease string, task *Task, response extagen
 	// Generating a git diff can take seconds on a large worktree. Do all such
 	// work before obtaining the metadata lock; the final Update fences the
 	// prepared data with the current lease and status so Cancel still wins.
+	fail := func(cause error) error {
+		finished := time.Now().UTC()
+		_, saveErr := m.store.Update(id, lease, []Status{StatusRunning}, func(current *Task) error {
+			current.Result, current.ExternalSessionID = result, response.State.ExternalSessionID
+			current.Status, current.Error, current.FinishedAt = StatusFailed, cause.Error(), &finished
+			current.ExecutionSucceeded, current.PatchStatus = true, "failed"
+			return nil
+		})
+		if saveErr == nil {
+			_ = m.store.Event(id, "patch_failed", map[string]any{"error": cause.Error()})
+		}
+		return errors.Join(cause, saveErr)
+	}
 	prepared, err := m.prepareCompletionFiles(task, result)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	finished := time.Now().UTC()
+	accepted := false
 	_, err = m.store.Update(id, lease, []Status{StatusRunning}, func(current *Task) error {
+		accepted = true
 		if err := m.store.writeCompletionFiles(id, prepared); err != nil {
 			return err
 		}
 		current.ExternalSessionID, current.Result = response.State.ExternalSessionID, result
 		current.HeadCommit, current.Artifacts = prepared.headCommit, prepared.metadata
+		current.ExecutionSucceeded, current.PatchStatus = true, "ready"
+		current.ChangedFiles, current.FinalTree = prepared.changed, prepared.finalTree
+		if len(prepared.patch) == 0 {
+			current.PatchStatus = "empty"
+		}
 		current.FinishedAt, current.Status = &finished, StatusCompleted
 		return nil
 	})
-	if err == nil {
+	if err != nil {
+		if !accepted {
+			return err
+		}
+		return fail(err)
+	} else {
 		_ = m.store.Event(id, "completed", map[string]any{"external_session_id": response.State.ExternalSessionID})
 	}
 	return err
@@ -749,8 +802,28 @@ func (m *Manager) prepareCompletionFiles(task *Task, result string) (*completion
 	if err != nil {
 		return nil, err
 	}
-	head, _ := gitOutput(task.WorktreePath, "rev-parse", "HEAD")
-	patch, _ := gitOutput(task.WorktreePath, "diff", "--binary", task.BaseCommit)
+	if task.WorktreePath == "" || task.BaseCommit == "" {
+		return nil, errors.New("missing worktree baseline")
+	}
+	head, err := gitOutput(task.WorktreePath, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	final, err := snapshotTree(task.WorktreePath)
+	if err != nil {
+		return nil, err
+	}
+	base := task.BaseTree
+	if base == "" {
+		if task.IncludeDirty {
+			return nil, errors.New("legacy task lacks dirty baseline; preserve the worktree for manual review")
+		}
+		base = task.BaseCommit
+	}
+	patch, changed, err := diffTrees(base, final, func(args ...string) (string, error) { return gitOutput(task.WorktreePath, args...) })
+	if err != nil {
+		return nil, err
+	}
 	patchPath := filepath.Join(dir, "diff.patch")
 	metadata := []apptrace.Artifact{{Path: patchPath, Kind: "git_diff", Size: int64(len(patch)), SHA256: apptrace.HashText(patch)}}
 	artifacts, err := json.MarshalIndent(metadata, "", "  ")
@@ -759,7 +832,7 @@ func (m *Manager) prepareCompletionFiles(task *Task, result string) (*completion
 	}
 	return &completionFiles{
 		result: []byte(result + "\n"), output: []byte(result + "\n"), patch: []byte(patch),
-		artifacts: append(artifacts, '\n'), headCommit: strings.TrimSpace(head), metadata: metadata,
+		artifacts: append(artifacts, '\n'), headCommit: strings.TrimSpace(head), finalTree: final, metadata: metadata, changed: changed,
 	}, nil
 }
 
@@ -855,6 +928,11 @@ func (m *Manager) Cancel(id string) error {
 }
 
 func (m *Manager) Resume(id, followUp string) (*Task, error) {
+	lock, err := m.lockDelivery()
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	current, err := m.store.Load(id)
 	if err != nil {
 		return nil, err
@@ -870,6 +948,10 @@ func (m *Manager) Resume(id, followUp string) (*Task, error) {
 		if task.Attempt > 0 && task.ExternalSessionID == "" {
 			task.DegradedResume = true
 		}
+		if strings.TrimSpace(followUp) != "" {
+			task.ExecutionSucceeded = false
+			task.PatchStatus = ""
+		}
 		task.Status, task.Error, task.FinishedAt, task.PID = StatusQueued, "", nil, 0
 		task.LeaseID, task.ExecutionID = newLease, execution
 		return nil
@@ -884,6 +966,11 @@ func (m *Manager) Resume(id, followUp string) (*Task, error) {
 }
 
 func (m *Manager) Apply(id string) error {
+	lock, err := m.lockDelivery()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	task, err := m.store.Load(id)
 	if err != nil {
 		return err
@@ -891,30 +978,94 @@ func (m *Manager) Apply(id string) error {
 	if task.Status != StatusCompleted {
 		return fmt.Errorf("task %s is not completed", id)
 	}
-	if dirty, _ := gitOutput(m.workspaceRoot, "status", "--porcelain"); strings.TrimSpace(dirty) != "" {
-		return fmt.Errorf("main workspace must be clean before apply")
+	if task.AppliedAt != nil {
+		return errors.New("patch already applied")
+	}
+	if task.PatchStatus == "empty" {
+		return errors.New("task completed without file changes")
 	}
 	dir, err := m.store.Dir(id)
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("git", "apply", "--3way", filepath.Join(dir, "diff.patch"))
-	cmd.Dir = m.workspaceRoot
-	if output, applyErr := cmd.CombinedOutput(); applyErr != nil {
-		return fmt.Errorf("git apply failed: %w: %s", applyErr, strings.TrimSpace(string(output)))
+	patch, err := os.ReadFile(filepath.Join(dir, "diff.patch"))
+	if err != nil {
+		return err
+	}
+	if err := verifyPatch(task, patch); err != nil {
+		return err
+	}
+	tree, err := snapshotWorkspace(m.workspaceRoot, true)
+	if err != nil {
+		return err
+	}
+	baseline := task.BaseTree
+	if baseline == "" {
+		if task.IncludeDirty || task.BaseCommit == "" {
+			return errors.New("cannot verify patch baseline")
+		}
+		raw, err := gitOutput(m.workspaceRoot, "rev-parse", task.BaseCommit+"^{tree}")
+		if err != nil {
+			return err
+		}
+		baseline = strings.TrimSpace(raw)
+	}
+	if tree != baseline {
+		return errors.New("main workspace differs from the patch baseline")
+	}
+	if !task.IncludeDirty {
+		dirty, err := gitOutput(m.workspaceRoot, "status", "--porcelain", "--", ".", ":(exclude).agent")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(dirty) != "" {
+			return errors.New("main workspace must be clean before apply")
+		}
+	}
+	if _, err = runGitInput(m.workspaceRoot, "", patch, "apply", "--check", "-"); err != nil {
+		return err
+	}
+	args := []string{"apply"}
+	if !task.IncludeDirty {
+		args = append(args, "--3way")
+	}
+	if _, err = runGitInput(m.workspaceRoot, "", patch, append(args, "-")...); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if _, err = m.store.Update(id, task.LeaseID, []Status{StatusCompleted}, func(t *Task) error { t.AppliedAt = &now; t.PatchStatus = "applied"; return nil }); err != nil {
+		return fmt.Errorf("patch applied but receipt failed: %w", err)
 	}
 	return m.store.Event(id, "applied", nil)
 }
 
 func (m *Manager) Cleanup(id string) error {
+	lock, err := m.lockDelivery()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	task, err := m.store.Load(id)
 	if err != nil {
 		return err
+	}
+	if task.PatchStatus == "failed" {
+		return errors.New("patch creation failed; resume artifact generation before cleanup")
 	}
 	if !terminal(task.Status) && task.Status != StatusInterrupted {
 		return fmt.Errorf("task %s is still active", id)
 	}
 	if task.WorktreePath != "" {
+		dir, err := m.store.Dir(id)
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(task.WorktreePath) != filepath.Join(dir, "worktree") {
+			return errors.New("worktree does not belong to this task")
+		}
+		if err := checkCleanup(task, dir); err != nil {
+			return err
+		}
 		cmd := exec.Command("git", "worktree", "remove", "--force", task.WorktreePath)
 		cmd.Dir = m.workspaceRoot
 		if output, removeErr := cmd.CombinedOutput(); removeErr != nil {
@@ -925,7 +1076,26 @@ func (m *Manager) Cleanup(id string) error {
 	return err
 }
 
-func (m *Manager) createWorktree(task *Task, lease string) error {
+func (m *Manager) createWorktree(ctx context.Context, task *Task, lease string) (err error) {
+	// Workers may take concurrent snapshots, but never during Apply or Cleanup.
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lock, err := m.deliveryLock(false)
+		if err == nil {
+			defer lock.Close()
+			break
+		}
+		if !errors.Is(err, privatefile.ErrLockBusy) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 	base, err := gitOutput(m.workspaceRoot, "rev-parse", "HEAD")
 	if err != nil {
 		return err
@@ -940,12 +1110,25 @@ func (m *Manager) createWorktree(task *Task, lease string) error {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git worktree add failed: %w: %s", err, strings.TrimSpace(string(output)))
 	}
+	// The worker has not started and no task owns this new checkout yet.
+	// Undo a partial initialization so a subsequent resume can retry it.
+	defer func() {
+		if err != nil {
+			_, cleanupErr := gitOutput(m.workspaceRoot, "worktree", "remove", "--force", worktree)
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
 	if task.IncludeDirty {
 		if err := m.copyDirtyToWorktree(worktree, dir); err != nil {
 			return err
 		}
 	}
+	initial, err := snapshotTree(worktree)
+	if err != nil {
+		return err
+	}
 	_, err = m.store.Update(task.ID, lease, []Status{StatusRunning}, func(current *Task) error {
+		current.BaseTree = initial
 		current.BaseCommit, current.WorktreePath = strings.TrimSpace(base), worktree
 		return nil
 	})
@@ -953,7 +1136,10 @@ func (m *Manager) createWorktree(task *Task, lease string) error {
 }
 
 func (m *Manager) copyDirtyToWorktree(worktree, dir string) error {
-	patch, _ := gitOutput(m.workspaceRoot, "diff", "--binary", "HEAD")
+	patch, err := gitOutput(m.workspaceRoot, "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--", ".", ":(exclude).agent")
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(patch) != "" {
 		patchPath := filepath.Join(dir, "initial.patch")
 		if err := os.WriteFile(patchPath, []byte(patch), 0o600); err != nil {
@@ -980,25 +1166,24 @@ func (m *Manager) copyUntracked(worktree string) error {
 	}
 	defer targetRoot.Close()
 
-	output, err := gitOutput(m.workspaceRoot, "ls-files", "--others", "--exclude-standard", "-z")
+	output, err := gitOutput(m.workspaceRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).agent")
 	if err != nil {
 		return err
 	}
 	for _, relative := range strings.Split(output, "\x00") {
-		relative = filepath.Clean(strings.TrimSpace(relative))
+		relative = filepath.Clean(relative)
 		if relative == "." || relative == "" {
 			continue
 		}
-		lower, baseName := strings.ToLower(filepath.ToSlash(relative)), strings.ToLower(filepath.Base(relative))
-		if strings.HasPrefix(baseName, ".env") || strings.HasPrefix(lower, ".agent/") || strings.Contains(lower, "credential") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") {
+		if !deliverablePath(relative) {
 			continue
 		}
 		info, statErr := sourceRoot.Lstat(relative)
-		if statErr != nil || info.IsDir() || info.Size() > 10<<20 {
-			continue
+		if statErr != nil {
+			return fmt.Errorf("stat untracked source %q: %w", relative, statErr)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing untracked symbolic link %q", relative)
+		if !info.Mode().IsRegular() || info.Size() > 10<<20 {
+			return fmt.Errorf("cannot copy untracked file %q: expected a regular file up to 10 MiB", relative)
 		}
 		if err := targetRoot.MkdirAll(filepath.Dir(relative), 0o755); err != nil {
 			return fmt.Errorf("create untracked target %q: %w", relative, err)
@@ -1018,7 +1203,7 @@ func (m *Manager) validateGit(includeDirty bool) error {
 	if _, err := gitOutput(m.workspaceRoot, "rev-parse", "--is-inside-work-tree"); err != nil {
 		return fmt.Errorf("subagents require a git workspace: %w", err)
 	}
-	status, err := gitOutput(m.workspaceRoot, "status", "--porcelain")
+	status, err := gitOutput(m.workspaceRoot, "status", "--porcelain", "--", ".", ":(exclude).agent")
 	if err != nil {
 		return err
 	}
@@ -1217,13 +1402,7 @@ func transient(err error) bool {
 	return strings.Contains(text, "rate") || strings.Contains(text, "tempor") || strings.Contains(text, "connection")
 }
 func gitOutput(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("git %s failed: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
-	}
-	return string(output), nil
+	return runGitInput(dir, "", nil, args...)
 }
 func newID() string          { return "agent_" + newToken() }
 func newLeaseID() string     { return "lease_" + newToken() }

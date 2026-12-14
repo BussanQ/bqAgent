@@ -20,30 +20,32 @@ import (
 	"bqagent/internal/session"
 	"bqagent/internal/subagent"
 	apptrace "bqagent/internal/trace"
-	"bqagent/internal/turn"
+
 	"bqagent/internal/version"
 	"bqagent/internal/workspace"
 )
 
 type cliOptions struct {
-	version         bool
-	acp             bool
-	doctor          bool
-	doctorActive    bool
-	doctorJSON      bool
-	background      bool
-	server          bool
-	ilinkLogin      bool
-	ilinkStatus     bool
-	listen          string
-	serverURL       string
-	resumeID        string
-	resumeRequested bool
-	sessionID       string
-	sessionRun      bool
-	serverRun       bool
-	subagentRun     string
-	subagentLease   string
+	version            bool
+	acp                bool
+	doctor             bool
+	doctorActive       bool
+	doctorJSON         bool
+	background         bool
+	server             bool
+	ilinkLogin         bool
+	ilinkStatus        bool
+	listen             string
+	serverURL          string
+	compactSession     string
+	restoreFullSession string
+	resumeID           string
+	resumeRequested    bool
+	sessionID          string
+	sessionRun         bool
+	serverRun          bool
+	subagentRun        string
+	subagentLease      string
 }
 
 type runDeps struct {
@@ -135,6 +137,28 @@ func runWithDeps(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer,
 	} else {
 		ws.GlobalAgentDir = ""
 	}
+	if options.compactSession != "" || options.restoreFullSession != "" {
+		if err := ctx.Err(); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		store := session.NewStore(ws.Root, session.Options{AgentDir: ws.AgentDir()})
+		if options.compactSession != "" {
+			var backup string
+			backup, err = store.CompactSession(options.compactSession)
+			if backup != "" {
+				fmt.Fprintln(stdout, "已校验会话备份", backup)
+			}
+		} else {
+			err = store.RestoreFullSession(options.restoreFullSession)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "会话存储模式已更新")
+		return 0
+	}
 	if err := options.resolveResume(ws); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -167,7 +191,7 @@ func runWithDeps(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer,
 		if options.server {
 			return runServerInBackground(stdout, stderr, deps, ws, options)
 		}
-		return runInBackground(stdout, stderr, deps, ws, options, taskArgs)
+		return runInBackground(stdout, stderr, deps, ws, options, taskArgs, getenv)
 	}
 
 	if options.server || options.serverRun {
@@ -242,6 +266,8 @@ func parseCLIWithHelp(args []string, helpOutput io.Writer) (cliOptions, []string
 	fs.BoolVar(&options.ilinkStatus, "ilink-status", false, "fetch the running server's iLink login status")
 	fs.StringVar(&options.listen, "listen", "127.0.0.1:8080", "HTTP listen address for server mode")
 	fs.StringVar(&options.serverURL, "server-url", "http://127.0.0.1:8080", "base URL of a running server for client-style commands")
+	fs.StringVar(&options.compactSession, "compact-session", "", "备份并将指定的 full 会话转为 compact")
+	fs.StringVar(&options.restoreFullSession, "restore-full-session", "", "从已校验的备份恢复尚无后续写入的 full 会话")
 	fs.StringVar(&options.resumeID, "resume", "", "resume a session; omit the ID to resume the latest conversation in this workspace")
 	fs.StringVar(&options.sessionID, "session-id", "", "internal session identifier")
 	fs.BoolVar(&options.sessionRun, "session-run", false, "internal background session runner")
@@ -254,6 +280,15 @@ func parseCLIWithHelp(args []string, helpOutput io.Writer) (cliOptions, []string
 			printCLIHelp(helpOutput, fs)
 		}
 		return cliOptions{}, nil, err
+	}
+	useStorage := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "compact-session" || f.Name == "restore-full-session" {
+			useStorage = true
+		}
+	})
+	if useStorage && (fs.NFlag() != 1 || len(fs.Args()) != 0 || strings.TrimSpace(options.compactSession+options.restoreFullSession) == "") {
+		return cliOptions{}, nil, errors.New("会话存储转换需要单独指定一个会话 ID")
 	}
 	if options.version {
 		return options, fs.Args(), nil
@@ -332,7 +367,7 @@ func runSubagentWorker(ctx context.Context, stderr io.Writer, getenv func(string
 	return 0
 }
 
-func runInBackground(stdout, stderr io.Writer, deps runDeps, ws *workspace.Workspace, options cliOptions, taskArgs []string) int {
+func runInBackground(stdout, stderr io.Writer, deps runDeps, ws *workspace.Workspace, options cliOptions, taskArgs []string, getenv func(string) string) int {
 	task := strings.Join(taskArgs, " ")
 	if strings.TrimSpace(task) == "" {
 		fmt.Fprintln(stderr, "background mode requires a task")
@@ -340,6 +375,7 @@ func runInBackground(stdout, stderr io.Writer, deps runDeps, ws *workspace.Works
 	}
 
 	sessionOptions := session.DefaultOptions()
+	sessionOptions.TranscriptMode = session.NormalizeTranscriptMode(getenv("SESSION_TRANSCRIPT_MODE"))
 	sessionOptions.AgentDir = ws.AgentDir()
 	store := session.NewStore(ws.Root, sessionOptions)
 	sessionID := effectiveSessionID(options)
@@ -357,9 +393,21 @@ func runInBackground(stdout, stderr io.Writer, deps runDeps, ws *workspace.Works
 		return 1
 	}
 
+	markLaunchFailed := func(cause error) error {
+		// A failed resume never acquired the right to alter the previous turn.
+		if sessionID != "" {
+			return nil
+		}
+		saved, release, err := store.OpenForWrite(savedSession.ID())
+		if err != nil {
+			return err
+		}
+		defer release()
+		return saved.MarkFailed(cause)
+	}
 	executable, err := deps.executable()
 	if err != nil {
-		if markErr := savedSession.MarkFailed(err); markErr != nil {
+		if markErr := markLaunchFailed(err); markErr != nil {
 			fmt.Fprintf(stderr, "mark session failed: %v\n", markErr)
 		}
 		fmt.Fprintln(stderr, err)
@@ -370,7 +418,7 @@ func runInBackground(stdout, stderr io.Writer, deps runDeps, ws *workspace.Works
 	childArgs = append(childArgs, taskArgs...)
 
 	if err := deps.startBackground(executable, childArgs, ws.Root, savedSession.OutputPath()); err != nil {
-		if markErr := savedSession.MarkFailed(err); markErr != nil {
+		if markErr := markLaunchFailed(err); markErr != nil {
 			fmt.Fprintf(stderr, "mark session failed: %v\n", markErr)
 		}
 		fmt.Fprintln(stderr, err)
@@ -379,6 +427,13 @@ func runInBackground(stdout, stderr io.Writer, deps runDeps, ws *workspace.Works
 
 	fmt.Fprintf(stdout, "session_id: %s\nsession_dir: %s\noutput_log: %s\n", savedSession.ID(), savedSession.Dir(), savedSession.OutputPath())
 	return 0
+}
+
+func foregroundTraceMode(s *session.Session) string {
+	if strings.EqualFold(s.Meta().CurrentMode, "ask") {
+		return "ask"
+	}
+	return "agent"
 }
 
 func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(string) string, ws *workspace.Workspace, systemPrompt, task string, options cliOptions) int {
@@ -399,6 +454,7 @@ func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(st
 	stablePrompt := agent.NewPromptSnapshot(promptSections.Stable, "", llmConfig.Model, llmConfig.APIType)
 
 	var (
+		runtime      appruntime.Runtime
 		conversation *appruntime.Conversation
 		outputWriter io.Writer = stdout
 		errorWriter  io.Writer = stderr
@@ -408,30 +464,40 @@ func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(st
 
 	sessionID := effectiveSessionID(options)
 	{
-		var createOptions *session.CreateOptions
-		if sessionID == "" {
-			createOptions = &session.CreateOptions{Task: task, Background: options.sessionRun}
+		if ctx.Err() != nil {
+			return 1
 		}
 		sessionOptions := session.Options{TranscriptMode: llmConfig.SessionTranscriptMode, OutputMaxBytes: llmConfig.SessionOutputMaxBytes, AgentDir: ws.AgentDir()}
-		conversation, err = appruntime.PrepareConversationWithPrompt(session.NewStore(ws.Root, sessionOptions), sessionID, createOptions, stablePrompt, func() (string, error) {
-			return promptSections.SessionContext, nil
-		})
-		if err != nil {
-			fmt.Fprintln(stderr, err)
+		store := session.NewStore(ws.Root, sessionOptions)
+		var saved *session.Session
+		var release func()
+		var errOpen error
+		if sessionID == "" {
+			saved, release, errOpen = appruntime.CreateSession(ctx, store, session.CreateOptions{Task: task, Background: options.sessionRun}, nil)
+		} else {
+			saved, release, errOpen = appruntime.AcquireSession(ctx, store, sessionID, nil)
+		}
+		if errOpen != nil {
+			fmt.Fprintln(stderr, errOpen)
 			return 1
+		}
+		defer release()
+		if model := strings.TrimSpace(saved.Meta().CurrentModel); model != "" {
+			llmConfig.Model = model
+			stablePrompt = agent.NewPromptSnapshot(promptSections.Stable, "", model, llmConfig.APIType)
 		}
 		defer func() {
 			if logFile != nil {
 				// Best-effort close of the session log file on exit.
 				_ = logFile.Close()
 			}
-			if trimErr := conversation.Session.TrimOutputLog(); trimErr != nil {
+			if trimErr := saved.TrimOutputLog(); trimErr != nil {
 				fmt.Fprintf(stderr, "trim session output: %v\n", trimErr)
 			}
 		}()
 
 		if !options.sessionRun {
-			logFile, err = conversation.Session.OpenOutputFile()
+			logFile, err = saved.OpenOutputFile()
 			if err != nil {
 				fmt.Fprintln(stderr, err)
 				return 1
@@ -439,6 +505,29 @@ func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(st
 			timestampedLogFile := logging.NewTimestampWriter(logFile)
 			outputWriter = io.MultiWriter(stdout, timestampedLogFile)
 			errorWriter = io.MultiWriter(stderr, timestampedLogFile)
+		}
+		runtime = appruntime.Factory{
+			Config:          llmConfig,
+			WorkspaceRoot:   ws.Root,
+			AgentDir:        ws.AgentDir(),
+			MemoryDir:       ws.WorkspaceMemoryDir(),
+			GlobalMemoryDir: ws.GlobalMemoryDir(),
+			Getenv:          getenv,
+			MCPConfigPaths:  ws.MCPConfigPaths(),
+			LogWriter:       errorWriter,
+		}.Build(ctx)
+
+		if err := ctx.Err(); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		stablePrompt = appruntime.PromptForMode(stablePrompt, strings.EqualFold(saved.Meta().CurrentMode, "ask"))
+		conversation, err = appruntime.PrepareSession(saved, stablePrompt, func() (string, error) {
+			return appruntime.SessionContext(task, promptSections.SessionContext, runtime.GlobalMemory, runtime.Memory), nil
+		})
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
 		}
 	}
 	systemPrompt = conversation.Prompt.Combined()
@@ -449,20 +538,10 @@ func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(st
 	}
 	fmt.Fprintf(errorWriter, "[Session] id=%s mode=%s\n", conversation.Session.ID(), mode)
 
-	runtime := appruntime.Factory{
-		Config:          llmConfig,
-		WorkspaceRoot:   ws.Root,
-		AgentDir:        ws.AgentDir(),
-		MemoryDir:       ws.WorkspaceMemoryDir(),
-		GlobalMemoryDir: ws.GlobalMemoryDir(),
-		Getenv:          getenv,
-		MCPConfigPaths:  ws.MCPConfigPaths(),
-		LogWriter:       errorWriter,
-	}.Build(ctx)
 	var runRecorder *apptrace.Recorder
 	if runtime.RunTraceEnabled {
 		var traceErr error
-		runRecorder, traceErr = apptrace.NewStore(ws.Root).Create(conversation.Session.ID(), apptrace.NewID("turn"), "", "agent", runtime.Model, systemPrompt)
+		runRecorder, traceErr = apptrace.NewStore(ws.Root).Create(conversation.Session.ID(), apptrace.NewID("turn"), "", foregroundTraceMode(conversation.Session), runtime.Model, systemPrompt)
 		if traceErr != nil {
 			fmt.Fprintf(errorWriter, "trace create failed: %v\n", traceErr)
 		}
@@ -471,9 +550,8 @@ func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(st
 		_ = conversation.Session.SetLastRunID(runRecorder.RunID())
 		ctx = apptrace.WithRunID(ctx, runRecorder.RunID())
 	}
-	app := agent.NewWithOptions(runtime.Client, runtime.Model, agent.Options{
+	executor := appruntime.TurnExecutor{Client: runtime.Client, Model: runtime.Model, TaskToolEnabled: runtime.TaskToolEnabled, Options: agent.Options{
 		EnableNativeWebSearch:   true,
-		Prompt:                  conversation.Prompt,
 		APIType:                 runtime.APIType,
 		Stream:                  true,
 		TokenSink:               io.Discard, // The CLI prints the complete reply after the turn.
@@ -481,16 +559,26 @@ func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(st
 		ProgressWriter:          stdout,
 		ToolDefinitions:         runtime.Catalog.Definitions(),
 		Functions:               runtime.Catalog.Registry(),
-		Recorder:                conversation.Recorder(),
 		WorkspaceRoot:           runtime.WorkspaceRoot,
 		Context:                 runtime.Context,
 		BashJobs:                runtime.BashJobs,
 		InvestigationRoundLimit: runtime.InvestigationRoundLimit,
 		Trace:                   runRecorder,
-	})
+	}}
 
+	if runRecorder != nil {
+		executor.Options.TurnID = runRecorder.TurnID()
+	}
 	if strings.TrimSpace(task) != "" {
-		if err := conversation.AddUserMessage(task); err != nil {
+		err = ctx.Err()
+		if err == nil {
+			err = conversation.AddUserMessage(task)
+		}
+		if err != nil {
+			_ = conversation.MarkFailed(err)
+			if runRecorder != nil {
+				_ = runRecorder.Finish("", err)
+			}
 			fmt.Fprintln(errorWriter, err)
 			return 1
 		}
@@ -500,63 +588,23 @@ func runForeground(ctx context.Context, stdout, stderr io.Writer, getenv func(st
 	ctx = agent.WithLiveTokenUsage(ctx, func(usage agent.LiveTokenUsage) {
 		turnUsage = usage
 	})
-	turnResult, err := app.RunTurn(ctx, conversation.Messages, runtime.MaxIterations)
-	result, updatedMessages := turnResult.Reply, turnResult.Messages
+	turnResult, err := executor.Execute(ctx, conversation, runtime.MaxIterations)
 	writeTurnTokenUsage(outputWriter, turnUsage)
-	err = persistTurnWorkingContext(conversation, updatedMessages, err, errorWriter)
+	if runRecorder != nil {
+		if finishErr := runRecorder.FinishTurn(turnResult.Reply, err, turnResult.Outcome); finishErr != nil {
+			fmt.Fprintln(errorWriter, finishErr)
+		}
+	}
 	if err != nil {
-		if runRecorder != nil {
-			_ = runRecorder.Finish("", err)
-		}
-		if markErr := conversation.MarkFailed(err); markErr != nil {
-			fmt.Fprintf(errorWriter, "mark session failed: %v\n", markErr)
-		}
 		fmt.Fprintln(errorWriter, err)
 		return 1
 	}
-
-	if markErr := markTurnEnded(conversation, turnResult.Outcome); markErr != nil {
-		fmt.Fprintf(errorWriter, "mark session completed: %v\n", markErr)
-	}
-	if runRecorder != nil {
-		_ = runRecorder.Finish(result, nil)
-	}
-
-	fmt.Fprintln(outputWriter, result)
+	fmt.Fprintln(outputWriter, turnResult.Reply)
 	return 0
 }
 
-// markTurnEnded persists the agent's real outcome so blocked or limited turns
-// (e.g. investigation_stalled) are not recorded as completed.
-func markTurnEnded(conversation *appruntime.Conversation, outcome turn.Outcome) error {
-	if conversation == nil || conversation.Session == nil {
-		return nil
-	}
-	return conversation.Session.MarkTurnEnded(outcome)
-}
-
-// persistTurnWorkingContext saves the working history returned by the agent as-is.
-// The built-in agent already manages context (including summaries), so success and
-// failure alike must keep it; re-pruning here would drop investigation results and
-// fall back to a stale summary.
-func persistTurnWorkingContext(conversation *appruntime.Conversation, updatedMessages []map[string]any, runErr error, errorWriter io.Writer) error {
-	if len(updatedMessages) == 0 {
-		return runErr
-	}
-	conversation.Messages = updatedMessages
-	saveErr := conversation.SaveWorkingContext()
-	if saveErr == nil {
-		return runErr
-	}
-	if runErr == nil {
-		return saveErr
-	}
-	fmt.Fprintf(errorWriter, "save working context: %v\n", saveErr)
-	return runErr
-}
-
 func (options cliOptions) usesTUI(task string) bool {
-	return strings.TrimSpace(task) == "" && !options.acp && !options.doctor && !options.background &&
+	return options.compactSession == "" && options.restoreFullSession == "" && strings.TrimSpace(task) == "" && !options.acp && !options.doctor && !options.background &&
 		!options.server && !options.serverRun && !options.sessionRun &&
 		!options.ilinkLogin && !options.ilinkStatus && options.subagentRun == ""
 }

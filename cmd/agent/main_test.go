@@ -14,9 +14,11 @@ import (
 	"strings"
 	"testing"
 
+	"bqagent/internal/agent"
 	"bqagent/internal/globalconfig"
 	appruntime "bqagent/internal/runtime"
 	"bqagent/internal/session"
+	apptrace "bqagent/internal/trace"
 	"bqagent/internal/turn"
 	"bqagent/internal/workspace"
 )
@@ -453,8 +455,7 @@ func TestPersistTurnWorkingContextKeepsReturnedMessagesOnFailure(t *testing.T) {
 	}
 	conversation := &appruntime.Conversation{Session: saved}
 	runErr := errors.New("model failed")
-	var stderr bytes.Buffer
-	if got := persistTurnWorkingContext(conversation, updated, runErr, &stderr); got != runErr {
+	if got := conversation.FinishTurn(&agent.TurnResult{Messages: updated}, runErr); got != runErr {
 		t.Fatalf("err=%v", got)
 	}
 	loaded, err := saved.LoadWorkingMessages()
@@ -465,7 +466,7 @@ func TestPersistTurnWorkingContextKeepsReturnedMessagesOnFailure(t *testing.T) {
 
 func TestPersistTurnWorkingContextSkipsEmptyMessages(t *testing.T) {
 	conversation := &appruntime.Conversation{Messages: []map[string]any{{"role": "user", "content": "old"}}}
-	if err := persistTurnWorkingContext(conversation, nil, nil, io.Discard); err != nil || len(conversation.Messages) != 1 {
+	if err := conversation.FinishTurn(&agent.TurnResult{}, nil); err != nil || len(conversation.Messages) != 1 {
 		t.Fatalf("err=%v messages=%v", err, conversation.Messages)
 	}
 }
@@ -482,7 +483,7 @@ func TestPersistTurnWorkingContextKeepsReturnedMessagesOnSuccess(t *testing.T) {
 		{"role": "assistant", "content": huge},
 	}
 	conversation := &appruntime.Conversation{Session: saved}
-	if err := persistTurnWorkingContext(conversation, updated, nil, io.Discard); err != nil {
+	if err := conversation.FinishTurn(&agent.TurnResult{Messages: updated}, nil); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := saved.LoadWorkingMessages()
@@ -499,11 +500,88 @@ func TestMarkTurnEndedPersistsBlockedOutcome(t *testing.T) {
 	}
 	outcome := turn.Outcome{}
 	outcome.Set(turn.Blocked, "investigation_stalled")
-	if err := markTurnEnded(&appruntime.Conversation{Session: saved}, outcome); err != nil {
+	if err := (&appruntime.Conversation{Session: saved}).FinishTurn(&agent.TurnResult{Outcome: outcome}, nil); err != nil {
 		t.Fatal(err)
 	}
 	meta := saved.Meta()
 	if string(meta.Status) != string(turn.Blocked) || meta.LastTurnOutcome == nil || meta.LastTurnOutcome.Reason != "investigation_stalled" {
 		t.Fatalf("meta=%+v", meta)
+	}
+}
+
+func TestStorageCommandsRequireStandaloneID(t *testing.T) {
+	for _, flag := range []string{"--compact-session", "--restore-full-session"} {
+		opts, _, err := parseCLI([]string{flag, "session"})
+		if err != nil || opts.usesTUI("") {
+			t.Fatalf("storage command: %v", err)
+		}
+		for _, args := range [][]string{{flag, ""}, {flag, "s", "task"}, {flag, "s", "--server"}, {flag, "s", "--resume", "id"}} {
+			if _, _, err := parseCLI(args); err == nil {
+				t.Fatalf("accepted %v", args)
+			}
+		}
+	}
+}
+
+func TestForegroundTaskCapabilityAndLimitedTrace(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	calls := 0
+	http.DefaultTransport = foregroundTestTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		var payload struct {
+			Tools []struct{ Function struct{ Name string } }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		found := map[string]bool{}
+		for _, tool := range payload.Tools {
+			found[tool.Function.Name] = true
+		}
+		if !found["task_update"] || !found["task_scope"] {
+			t.Errorf("task tools missing %v", found)
+		}
+		recorder := httptest.NewRecorder()
+		writeChatCompletionStream(recorder, "done")
+		return recorder.Result(), nil
+	})
+	env := map[string]string{"HOME": home, "USERPROFILE": home, "LLM_BASE_URL": "https://provider.test/v1", "LLM_API_TYPE": "openai", "LLM_MODEL": "test-model", "ENABLE_TASK_TOOL": "true", "AGENT_MAX_ITERATIONS": "1", "RUN_TRACE_ENABLED": "true"}
+	var out, stderr bytes.Buffer
+	code := runWithDeps(t.Context(), nil, &out, &stderr, []string{"Write missing.json."}, func(k string) string { return env[k] }, runDeps{getwd: func() (string, error) { return root, nil }})
+	if code != 0 || calls != 1 {
+		t.Fatalf("code=%d calls=%d stderr=%s", code, calls, stderr.String())
+	}
+	store := session.NewStore(root, session.Options{AgentDir: filepath.Join(home, ".agent")})
+	// List exposes interactive chats only. Open this one-shot session directly.
+	paths, err := filepath.Glob(filepath.Join(home, ".agent", "sessions", session.WorkspaceDirectoryName(root), "*", "meta.json"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("sessions=%v err=%v", paths, err)
+	}
+	saved, err := store.Open(filepath.Base(filepath.Dir(paths[0])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := saved.Meta()
+	trace, err := apptrace.NewStore(root).Load(meta.LastRunID)
+	if err != nil || meta.LastTurnOutcome == nil || meta.LastTurnOutcome.Status != turn.BudgetLimited || trace.Outcome == nil || trace.Outcome.Status != meta.LastTurnOutcome.Status || trace.Outcome.Reason != meta.LastTurnOutcome.Reason {
+		t.Fatalf("session=%+v trace=%+v err=%v", meta, trace, err)
+	}
+}
+
+func TestForegroundTraceUsesSavedAskMode(t *testing.T) {
+	saved, err := session.NewStore(t.TempDir()).Create(session.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foregroundTraceMode(saved) != "agent" {
+		t.Fatal("unexpected default mode")
+	}
+	if err = saved.SetCurrentMode("ask"); err != nil {
+		t.Fatal(err)
+	}
+	if foregroundTraceMode(saved) != "ask" {
+		t.Fatal("lost ask mode")
 	}
 }

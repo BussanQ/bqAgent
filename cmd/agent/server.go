@@ -19,6 +19,19 @@ import (
 	"bqagent/internal/workspace"
 )
 
+type workspaceCloser struct {
+	cancel context.CancelFunc
+	broker io.Closer
+}
+
+func (c workspaceCloser) Close() error {
+	c.cancel()
+	if c.broker == nil {
+		return nil
+	}
+	return c.broker.Close()
+}
+
 func runServerInBackground(stdout, stderr io.Writer, deps runDeps, ws *workspace.Workspace, options cliOptions) int {
 	outputPath, err := serverOutputPath(ws)
 	if err != nil {
@@ -65,9 +78,10 @@ func runServer(ctx context.Context, stdout, stderr io.Writer, getenv func(string
 			if promptErr != nil {
 				return nil, nil, promptErr
 			}
-			// Discovery belongs to the server, not the short-lived workspace-open request.
-			selectedService, broker := newConversationService(ctx, getenv, selected, prompt, stdout)
-			return selectedService, broker, nil
+			// Discovery lives until eviction or server shutdown.
+			workspaceCtx, cancel := context.WithCancel(ctx)
+			selectedService, broker := newConversationService(workspaceCtx, getenv, selected, prompt, stdout)
+			return selectedService, workspaceCloser{cancel: cancel, broker: broker}, nil
 		},
 	})
 	if err != nil {

@@ -257,7 +257,7 @@ func (runner *ChannelTurnRunner) process(ctx context.Context, options ChannelTur
 		return state, nil
 	}
 	if dedupeKey != "" && dedupeKey == state.PendingKey && state.PendingReply != "" {
-		state.PendingReply = sanitizeChannelReply(state.PendingReply)
+		state.PendingReply = SanitizeChannelReply(state.PendingReply)
 		if err := options.SendReply(ctx, state.PendingReply); err != nil {
 			state.LastError = err.Error()
 			// Best-effort persist; the send error below is the one that matters.
@@ -290,7 +290,7 @@ func (runner *ChannelTurnRunner) process(ctx context.Context, options ChannelTur
 
 	state.SessionID = response.SessionID
 	state.PendingKey = dedupeKey
-	state.PendingReply = sanitizeChannelReply(response.Reply)
+	state.PendingReply = SanitizeChannelReply(response.Reply)
 	state.LastError = ""
 	if err := options.SaveState(state); err != nil {
 		return state, err

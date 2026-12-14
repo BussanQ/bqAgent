@@ -1,6 +1,9 @@
 package server
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 type KeyedLocker struct {
 	mu    sync.Mutex
@@ -8,7 +11,7 @@ type KeyedLocker struct {
 }
 
 type lockEntry struct {
-	mu   sync.Mutex
+	held chan struct{}
 	refs int
 }
 
@@ -17,15 +20,29 @@ func NewKeyedLocker() *KeyedLocker {
 }
 
 func (locker *KeyedLocker) Lock(key string) func() {
-	if key == "" {
-		return func() {}
-	}
+	unlock, _ := locker.LockContext(context.Background(), key)
+	return unlock
+}
 
+func (locker *KeyedLocker) LockContext(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if key == "" {
+		return func() {}, nil
+	}
 	entry := locker.acquireEntry(key)
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
+	select {
+	case entry.held <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-entry.held
+			locker.releaseEntry(key, entry)
+			return nil, err
+		}
+		return func() { <-entry.held; locker.releaseEntry(key, entry) }, nil
+	case <-ctx.Done():
 		locker.releaseEntry(key, entry)
+		return nil, ctx.Err()
 	}
 }
 
@@ -35,12 +52,14 @@ func (locker *KeyedLocker) TryLock(key string) (func(), bool) {
 	}
 
 	entry := locker.acquireEntry(key)
-	if !entry.mu.TryLock() {
+	select {
+	case entry.held <- struct{}{}:
+	default:
 		locker.releaseEntry(key, entry)
 		return nil, false
 	}
 	return func() {
-		entry.mu.Unlock()
+		<-entry.held
 		locker.releaseEntry(key, entry)
 	}, true
 }
@@ -50,7 +69,7 @@ func (locker *KeyedLocker) acquireEntry(key string) *lockEntry {
 	defer locker.mu.Unlock()
 	entry, ok := locker.locks[key]
 	if !ok {
-		entry = &lockEntry{}
+		entry = &lockEntry{held: make(chan struct{}, 1)}
 		locker.locks[key] = entry
 	}
 	entry.refs++

@@ -16,6 +16,8 @@ import (
 	"bqagent/internal/agent"
 	"bqagent/internal/globalconfig"
 	"bqagent/internal/modelcatalog"
+	appruntime "bqagent/internal/runtime"
+	"bqagent/internal/session"
 )
 
 const maxProviderModelsResponseBytes = 2 << 20
@@ -58,11 +60,23 @@ func (handler *handler) handleProviders(writer http.ResponseWriter, request *htt
 		writeError(writer, http.StatusServiceUnavailable, chatResponse{Error: "provider settings unavailable"})
 		return
 	}
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
+	if err != nil {
+		writeWorkspaceError(writer, err)
+		return
+	}
+	defer releaseWorkspace()
+	var input providerSettingsInput
+	if request.Method == http.MethodPut {
+		if err := decodeProviderJSON(writer, request, &input); err != nil {
+			writeError(writer, http.StatusBadRequest, chatResponse{Error: err.Error()})
+			return
+		}
+	}
 	handler.providerMu.Lock()
 	defer handler.providerMu.Unlock()
-	service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
-	if err != nil {
-		writeError(writer, http.StatusBadRequest, chatResponse{Error: err.Error()})
+	if err := request.Context().Err(); err != nil {
+		writeWorkspaceError(writer, err)
 		return
 	}
 	magpie, err := globalconfig.LoadMagpie(filepath.Dir(handler.providers.Path()))
@@ -79,11 +93,6 @@ func (handler *handler) handleProviders(writer http.ResponseWriter, request *htt
 		}
 		writeJSON(writer, http.StatusOK, runtimeProviderResponse(config, service, magpie))
 	case http.MethodPut:
-		var input providerSettingsInput
-		if err := decodeProviderJSON(writer, request, &input); err != nil {
-			writeError(writer, http.StatusBadRequest, chatResponse{Error: err.Error()})
-			return
-		}
 		useMagpie := magpie != nil && input.ActiveProvider == "magpie"
 		if magpie != nil {
 			for _, provider := range input.Providers {
@@ -156,8 +165,44 @@ func (handler *handler) handleProviderSelection(writer http.ResponseWriter, requ
 		writeError(writer, http.StatusBadRequest, chatResponse{Error: err.Error()})
 		return
 	}
+	ctx := request.Context()
+	service, releaseWorkspace, err := handler.serviceForWorkspace(ctx, request.URL.Query().Get("workspace_id"))
+	if err != nil {
+		writeWorkspaceError(writer, err)
+		return
+	}
+	defer releaseWorkspace()
+	var saved *session.Session
+	if strings.TrimSpace(selection.SessionID) != "" {
+		var release func()
+		saved, release, err = appruntime.AcquireSession(ctx, service.store, selection.SessionID, service.locker)
+		if err != nil {
+			if ctx.Err() != nil {
+				writeWorkspaceError(writer, ctx.Err())
+			} else {
+				writeError(writer, http.StatusBadRequest, chatResponse{Error: fmt.Sprintf("apply session model: %v", err)})
+			}
+			return
+		}
+		defer release()
+	}
+	finish := func() {
+		info := service.RuntimeLLMInfo()
+		if saved != nil {
+			if err := saved.SetCurrentModel(selection.Model); err != nil {
+				writeError(writer, http.StatusBadRequest, chatResponse{Error: fmt.Sprintf("apply session model: %v", err)})
+				return
+			}
+			info.Mode = storedChatMode(saved.Meta().CurrentMode)
+		}
+		writeJSON(writer, http.StatusOK, info)
+	}
 	handler.providerMu.Lock()
 	defer handler.providerMu.Unlock()
+	if ctx.Err() != nil {
+		writeWorkspaceError(writer, ctx.Err())
+		return
+	}
 	if selection.ProviderID == "magpie" {
 		magpie, err := globalconfig.LoadMagpie(filepath.Dir(handler.providers.Path()))
 		if err != nil {
@@ -169,17 +214,8 @@ func (handler *handler) handleProviderSelection(writer http.ResponseWriter, requ
 				writeError(writer, http.StatusBadRequest, chatResponse{Error: "unknown Magpie model"})
 				return
 			}
-			service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
-			if err != nil {
-				writeError(writer, http.StatusBadRequest, chatResponse{Error: err.Error()})
-				return
-			}
 			applyMagpieProvider(service, magpie, selection.Model)
-			if err := service.setSessionModel(selection.SessionID, selection.Model); err != nil {
-				writeError(writer, http.StatusBadRequest, chatResponse{Error: fmt.Sprintf("apply session model: %v", err)})
-				return
-			}
-			writeJSON(writer, http.StatusOK, service.RuntimeLLMInfoForSession(selection.SessionID))
+			finish()
 			return
 		}
 	}
@@ -208,16 +244,11 @@ func (handler *handler) handleProviderSelection(writer http.ResponseWriter, requ
 		writeError(writer, http.StatusBadRequest, chatResponse{Error: err.Error()})
 		return
 	}
-	service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
-	if err != nil || handler.applyProvider(service, config) != nil {
+	if err := handler.applyProvider(service, config); err != nil {
 		writeError(writer, http.StatusInternalServerError, chatResponse{Error: "apply provider failed"})
 		return
 	}
-	if err := service.setSessionModel(selection.SessionID, selection.Model); err != nil {
-		writeError(writer, http.StatusBadRequest, chatResponse{Error: fmt.Sprintf("apply session model: %v", err)})
-		return
-	}
-	writeJSON(writer, http.StatusOK, service.RuntimeLLMInfoForSession(selection.SessionID))
+	finish()
 }
 
 func (handler *handler) handleProviderModels(writer http.ResponseWriter, request *http.Request) {

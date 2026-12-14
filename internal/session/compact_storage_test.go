@@ -63,7 +63,7 @@ func TestCompactSessionMigratesLegacyMessageFiles(t *testing.T) {
 		{name: "equal times prefer working", transcript: transcript, working: working, want: "summary"},
 		{name: "working only", working: working, want: "summary"},
 		{name: "invalid working falls back", transcript: transcript, working: "not-json\n", newer: "working", want: "new request"},
-		{name: "invalid transcript falls back", transcript: "not-json\n", working: working, newer: "transcript", want: "summary"},
+		{name: "corrupt newer transcript cannot silently roll back", transcript: "not-json\n", working: working, newer: "transcript", wantErr: true},
 		{name: "both invalid remain intact", transcript: "bad-transcript\n", working: "bad-working\n", wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

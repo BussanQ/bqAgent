@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
@@ -175,6 +176,7 @@ func checkOutputFiles(ctx context.Context, workspace string, paths []string) err
 		return err
 	}
 	var root *os.Root
+	var unverified error
 	for _, path := range paths {
 		name := filepath.Clean(path)
 		if filepath.IsAbs(name) {
@@ -197,13 +199,41 @@ func checkOutputFiles(ctx context.Context, workspace string, paths []string) err
 			defer root.Close()
 		}
 		if err := checkOutputFile(ctx, root, name); err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			detail := fmt.Errorf("%s: %w", path, err)
+			if !errors.Is(err, errOutputCheckLimit) {
+				return detail
+			}
+			// A size limit on one file must not mask a later missing file.
+			unverified = errors.Join(unverified, detail)
 		}
 	}
-	return nil
+	return unverified
 }
 
-func checkOutputFile(ctx context.Context, root *os.Root, name string) error {
+var errOutputCheckLimit = errors.New("file exceeds the 32 MiB automatic format-check limit")
+
+type invalidOutput struct {
+	cause  error
+	digest [32]byte
+}
+
+func (e *invalidOutput) Error() string { return e.cause.Error() }
+func (e *invalidOutput) Unwrap() error { return e.cause }
+
+func (s *runState) noteFileFailure(err error) {
+	key := err.Error()
+	var invalid *invalidOutput
+	if errors.As(err, &invalid) {
+		key += string(invalid.digest[:])
+	}
+	if s.fileFailureKey != key {
+		s.fileFailures = 0
+	}
+	s.fileFailureKey = key
+	s.fileFailures++
+}
+
+func checkOutputFile(ctx context.Context, root *os.Root, name string) (result error) {
 	info, err := root.Stat(name)
 	switch {
 	case err != nil:
@@ -221,7 +251,7 @@ func checkOutputFile(ctx context.Context, root *os.Root, name string) error {
 	}
 	const max = 32 << 20
 	if info.Size() > max {
-		return errors.New("file exceeds the 32 MiB automatic format-check limit")
+		return errOutputCheckLimit
 	}
 	f, err := root.Open(name)
 	if err != nil {
@@ -233,11 +263,16 @@ func checkOutputFile(ctx context.Context, root *os.Root, name string) error {
 		return err
 	}
 	if len(data) > max {
-		return errors.New("file exceeds the 32 MiB automatic format-check limit")
+		return errOutputCheckLimit
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	defer func() {
+		if result != nil {
+			result = &invalidOutput{cause: result, digest: sha256.Sum256(data)}
+		}
+	}()
 	switch ext {
 	case ".xml", ".musicxml":
 		d := xml.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))

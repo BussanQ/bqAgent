@@ -35,7 +35,6 @@ func PrepareConversationWithPrompt(store *session.Store, sessionID string, creat
 		savedSession *session.Session
 		err          error
 	)
-	stablePrompt = agent.NewFrozenPromptSnapshot(stablePrompt.Stable, stablePrompt.SessionContext)
 
 	sessionID = strings.TrimSpace(sessionID)
 	switch {
@@ -55,6 +54,13 @@ func PrepareConversationWithPrompt(store *session.Store, sessionID string, creat
 		return nil, err
 	}
 
+	return PrepareSession(savedSession, stablePrompt, buildSessionContext)
+}
+
+// PrepareSession uses the session reloaded under the caller's writer lease.
+func PrepareSession(savedSession *session.Session, stablePrompt agent.PromptSnapshot, buildSessionContext SessionContextBuilder) (*Conversation, error) {
+	stablePrompt = agent.NewFrozenPromptSnapshot(stablePrompt.Stable, stablePrompt.SessionContext)
+	var err error
 	messages := []map[string]any{}
 	if savedSession != nil {
 		if err := savedSession.MarkRunning(); err != nil {
@@ -62,8 +68,7 @@ func PrepareConversationWithPrompt(store *session.Store, sessionID string, creat
 		}
 		usingWorkingContext := false
 		messages, usingWorkingContext, err = savedSession.LoadResumableMessages()
-		// Compact transcripts now also carry working snapshots. Startup
-		// maintenance may already have moved a legacy summary into that file.
+		// Lazy migration can move a legacy summary into the compact journal.
 		if err == nil && (usingWorkingContext || savedSession.TranscriptMode() == session.TranscriptModeCompact) {
 			var migrated bool
 			messages, migrated = migrateSyntheticSummaryRoles(messages)
@@ -168,7 +173,7 @@ func (conversation *Conversation) EnsurePromptSnapshot(snapshot agent.PromptSnap
 	if len(updated) == len(promptMessages) && removeCount == 0 {
 		return conversation.Session.RecordMessages(promptMessages...)
 	}
-	if conversation.UsingWorkingContext {
+	if conversation.UsingWorkingContext || conversation.Session.TranscriptMode() == session.TranscriptModeFull {
 		return conversation.Session.SaveWorkingMessages(updated)
 	}
 	return conversation.Session.RewriteMessages(updated)

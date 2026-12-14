@@ -233,7 +233,7 @@ func TestRunTurnProgressTimeoutPreservesCompletedTools(t *testing.T) {
 
 func TestRunTurnReportsInterruptedReplySaveFailure(t *testing.T) {
 	providerErr := errors.New("connection lost")
-	app := NewWithOptions(&interruptedReplyClient{chunks: []string{"partial"}, err: providerErr}, "test", Options{Stream: true, Recorder: &failingRecorder{failAfter: 1}})
+	app := NewWithOptions(&interruptedReplyClient{chunks: []string{"partial"}, err: providerErr}, "test", Options{Stream: true, TaskStore: &memoryTaskStore{}, Recorder: &failingRecorder{failAfter: 1}})
 	result, err := app.RunTurn(context.Background(), nil, 1)
 	if !errors.Is(err, providerErr) || !strings.Contains(err.Error(), "save interrupted reply") || result.Outcome.Status != turn.Failed {
 		t.Fatalf("result=%+v error=%v", result, err)

@@ -116,7 +116,7 @@ func (channel *ServerChanChannel) handleChat(writer http.ResponseWriter, request
 			return nil
 		},
 		SendReply: func(ctx context.Context, reply string) error {
-			deliveredReply = sanitizeChannelReply(reply)
+			deliveredReply = SanitizeChannelReply(reply)
 			title, desp := serverchanclient.BuildReply(serverChanRequest.Title, deliveredReply)
 			result, sendErr := channel.serverChanClient.Send(ctx, serverChanRequest.SendKey, title, desp)
 			if sendErr == nil {

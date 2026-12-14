@@ -1,9 +1,19 @@
 package agent
 
 import (
-	"bqagent/internal/transcript"
 	"encoding/json"
+
+	"bqagent/internal/transcript"
 )
+
+// PersistedFinalContent applies the same Responses phase selection as a live reply.
+func PersistedFinalContent(row map[string]any) string {
+	phase, _ := row["phase"].(string)
+	if row["role"] != "assistant" || phase == "commentary" || row["tool_calls"] != nil || row["content"] == nil {
+		return ""
+	}
+	return (AssistantMessage{Content: row["content"], Phase: phase, ResponseItems: responseItemsFromMessage(row)}).FinalContent()
+}
 
 func responseItemsFromMessage(message map[string]any) []json.RawMessage {
 	value, ok := message["response_items"]
@@ -85,6 +95,7 @@ func chatMessagesWithoutResponseMetadata(messages []map[string]any) []map[string
 		delete(message, transcript.ExternalPatchKey)
 		delete(message, transcript.ExternalInputKey)
 		delete(message, transcript.SubmissionKey)
+		delete(message, transcript.DeliveryKey)
 	}
 	return result
 }

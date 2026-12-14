@@ -4,9 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"bqagent/internal/agent"
 	"bqagent/internal/extagent"
-	"bqagent/internal/tools"
 )
 
 type ChatMode string
@@ -15,20 +13,6 @@ const (
 	ChatModeRun ChatMode = "run"
 	ChatModeAsk ChatMode = "ask"
 )
-
-const askModeSystemPrompt = `# Ask mode
-
-The current conversation is in Ask mode. Provide read-only question answering and analysis only.
-You may inspect workspace files and retrieve information with the available read-only tools. Do not modify, create, rename, or delete files; do not execute shell commands; do not install anything; do not change memory; and do not start or control external coding agents or subagents.
-If the user asks you to make a change or execute a command, explain that Ask mode is read-only and ask them to switch to Run mode with /run before repeating the request.`
-
-var askModeReadOnlyTools = map[string]struct{}{
-	"read_file":  {},
-	"grep":       {},
-	"glob":       {},
-	"web_search": {},
-	"web_fetch":  {},
-}
 
 func parseChatMode(value string) (ChatMode, error) {
 	switch ChatMode(strings.ToLower(strings.TrimSpace(value))) {
@@ -54,37 +38,6 @@ func persistedChatMode(mode ChatMode) string {
 		return string(mode)
 	}
 	return ""
-}
-
-func promptForChatMode(prompt agent.PromptSnapshot, mode ChatMode) agent.PromptSnapshot {
-	if mode != ChatModeAsk {
-		return prompt
-	}
-	stable := strings.TrimSpace(prompt.Stable)
-	if stable != "" {
-		stable += "\n\n"
-	}
-	stable += askModeSystemPrompt
-	return agent.NewFrozenPromptSnapshot(stable, prompt.SessionContext)
-}
-
-func toolsetForChatMode(mode ChatMode, definitions []tools.Definition, functions map[string]tools.Function) ([]tools.Definition, map[string]tools.Function) {
-	if mode != ChatModeAsk {
-		return definitions, functions
-	}
-	filteredDefinitions := make([]tools.Definition, 0, len(askModeReadOnlyTools))
-	for _, definition := range definitions {
-		if _, ok := askModeReadOnlyTools[definition.Function.Name]; ok {
-			filteredDefinitions = append(filteredDefinitions, definition)
-		}
-	}
-	filteredFunctions := make(map[string]tools.Function, len(askModeReadOnlyTools))
-	for name, function := range functions {
-		if _, ok := askModeReadOnlyTools[name]; ok {
-			filteredFunctions[name] = function
-		}
-	}
-	return filteredDefinitions, filteredFunctions
 }
 
 func chatModeCommand(message string) (ChatMode, bool) {

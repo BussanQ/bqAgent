@@ -8,14 +8,6 @@ import (
 	"bqagent/internal/session"
 )
 
-func (service *Service) sessionServiceTier(saved *session.Session) string {
-	service = service.withLLMSnapshot()
-	if saved != nil && saved.Meta().FastMode && service.apiType != agent.APITypeAnthropic {
-		return "priority"
-	}
-	return ""
-}
-
 func (service *Service) handleFastCommand(message string, saved *session.Session, attachments bool) (string, bool, error) {
 	service = service.withLLMSnapshot()
 	fields := strings.Fields(message)

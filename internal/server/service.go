@@ -10,9 +10,8 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
-	"sort"
+
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,7 +26,7 @@ import (
 	appruntime "bqagent/internal/runtime"
 	"bqagent/internal/session"
 	"bqagent/internal/subagent"
-	"bqagent/internal/taskstate"
+
 	"bqagent/internal/tools"
 	apptrace "bqagent/internal/trace"
 	"bqagent/internal/turn"
@@ -78,6 +77,7 @@ type llmConfiguration struct {
 }
 
 type Service struct {
+	historyIndexes *historyIndexCache
 	*llmConfiguration
 	llm                       *atomic.Pointer[llmConfiguration]
 	mcp                       *mcp.Discovery
@@ -303,11 +303,9 @@ func NewService(options ServiceOptions) *Service {
 		sessionOptions.AgentDir = options.AgentDir
 	}
 	store := session.NewStore(options.WorkspaceRoot, sessionOptions)
-	for _, maintenanceErr := range store.MaintainExistingSessions() {
-		log.Printf("session maintenance: %v", maintenanceErr)
-	}
 	service := &Service{
-		mcp: options.MCP,
+		historyIndexes: &historyIndexCache{},
+		mcp:            options.MCP,
 		llmConfiguration: &llmConfiguration{
 			providerID:        strings.TrimSpace(options.ProviderID),
 			client:            options.Client,
@@ -641,20 +639,14 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 	}
 	conversationType := requestedConversationType
 	var groupConfig session.GroupConfig
-	if sessionID != "" {
-		canonicalID, canonicalErr := session.CanonicalID(sessionID)
-		if canonicalErr != nil {
-			return TurnResponse{}, canonicalErr
-		}
-		sessionID = canonicalID
-		unlock := service.locker.Lock(sessionID)
-		defer unlock()
-	}
-	var lockedSession bool
+	var lockedSession *session.Session
 	effectiveModel := service.model
 	mode := ChatModeRun
 	if sessionID != "" {
-		savedSession, openErr := service.store.Open(sessionID)
+		savedSession, release, openErr := appruntime.AcquireSession(ctx, service.store, sessionID, service.locker)
+		if openErr == nil {
+			defer release()
+		}
 		if request.queuedCompact || request.queuedMessage {
 			if err := ctx.Err(); err != nil {
 				return TurnResponse{}, err
@@ -669,12 +661,7 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		}
 		switch {
 		case openErr == nil:
-			gate, gateErr := savedSession.OpenContextLock(false)
-			if gateErr != nil {
-				return TurnResponse{}, gateErr
-			}
-			defer gate.Close()
-			lockedSession = true
+			lockedSession = savedSession
 			effectiveModel = service.effectiveModel(savedSession)
 			mode = storedChatMode(savedSession.Meta().CurrentMode)
 			conversationType = storedConversationType(savedSession.Meta().ConversationType)
@@ -724,30 +711,40 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 	if err != nil {
 		return TurnResponse{}, err
 	}
-	stablePrompt = promptForChatMode(stablePrompt, mode)
+	stablePrompt = appruntime.PromptForMode(stablePrompt, mode == ChatModeAsk)
 	if conversationType == ConversationTypeGroup {
 		stablePrompt = promptForGroup(stablePrompt, groupConfig)
 	}
-	if !lockedSession {
+	if err := ctx.Err(); err != nil {
+		return TurnResponse{}, err
+	}
+	if lockedSession == nil {
 		// Acquire the same cross-process lock before preparing the first prompt.
 		// A missing requested ID follows the existing fresh-session behavior.
-		fresh, createErr := service.store.Create(*createOptions)
-		if createErr != nil {
-			return TurnResponse{}, createErr
+		var release func()
+		lockedSession, release, err = appruntime.CreateSession(ctx, service.store, *createOptions, service.locker)
+		if err != nil {
+			return TurnResponse{}, err
 		}
-		sessionID = fresh.ID()
-		unlock := service.locker.Lock(sessionID)
-		defer unlock()
-		gate, gateErr := fresh.OpenContextLock(false)
-		if gateErr != nil {
-			return TurnResponse{}, gateErr
-		}
-		defer gate.Close()
+		defer release()
 	}
-	conversation, err := appruntime.PrepareConversationWithPrompt(service.store, sessionID, createOptions, stablePrompt, func() (string, error) {
+	if err := ctx.Err(); err != nil {
+		return TurnResponse{}, err
+	}
+	conversation, err := appruntime.PrepareSession(lockedSession, stablePrompt, func() (string, error) {
 		return service.currentSessionContext(effectiveText, initialSessionContext)
 	})
 	if err != nil {
+		return TurnResponse{}, err
+	}
+	// A command or attachment may fail before a built-in turn is started.
+	// Keep these exits from leaving a running session behind.
+	defer func() {
+		if err != nil && conversation.Session.Meta().Status == session.StatusRunning {
+			markConversationFailed(conversation, err)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
 		return TurnResponse{}, err
 	}
 	if conversationType == ConversationTypeGroup {
@@ -777,6 +774,10 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 				err = clearErr
 			}
 		}()
+	}
+	if err := ctx.Err(); err != nil {
+		markConversationFailed(conversation, err)
+		return TurnResponse{}, err
 	}
 	if conversation.Session.Meta().CurrentMode != persistedChatMode(mode) {
 		if err := conversation.Session.SetCurrentMode(persistedChatMode(mode)); err != nil {
@@ -820,6 +821,10 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 	logWriter := service.turnLogWriter(sessionLogWriter, options.OutputWriter)
 	turnErrorWriter := service.turnErrorWriter(sessionLogWriter, options.OutputWriter)
 
+	if err := ctx.Err(); err != nil {
+		markConversationFailed(conversation, err)
+		return TurnResponse{}, err
+	}
 	if _, isModeCommand := chatModeCommand(message); isModeCommand {
 		reply := chatModeCommandReply(mode)
 		userMessage := map[string]any{"role": "user", "content": message}
@@ -855,6 +860,10 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		return TurnResponse{SessionID: conversation.Session.ID(), Reply: feedbackReply}, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		markConversationFailed(conversation, err)
+		return TurnResponse{}, err
+	}
 	if reply, handled, commandErr := service.handleFastCommand(message, conversation.Session, len(request.Images) > 0 || len(request.Files) > 0); handled {
 		if commandErr != nil {
 			writeTurnError(turnErrorWriter, commandErr)
@@ -874,6 +883,9 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		writeTurnError(turnErrorWriter, modelErr)
 		markConversationFailed(conversation, modelErr)
 		return TurnResponse{}, modelErr
+	}
+	if err := ctx.Err(); err != nil {
+		return TurnResponse{}, err
 	}
 	previousModel := conversation.Session.Meta().CurrentModel
 	if modelReply, handled, modelErr := service.handleModelCommand(message, conversation.Session); handled {
@@ -938,6 +950,10 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		markConversationFailed(conversation, skillErr)
 		return TurnResponse{}, skillErr
 	}
+	if err := ctx.Err(); err != nil {
+		markConversationFailed(conversation, err)
+		return TurnResponse{}, err
+	}
 	resolvedFiles, attachmentErr := service.materializeFiles(conversation.Session.ID(), request.Files)
 	if attachmentErr != nil {
 		writeTurnError(turnErrorWriter, attachmentErr)
@@ -963,6 +979,10 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		if agent, _, _, err := service.externalBroker.Resolve(message, conversation.Session.ID(), request.Agent, len(request.Images)+len(request.Files) > 0); err == nil && (agent == extagent.AgentCodex || agent == extagent.AgentClaude || agent == extagent.AgentOpenCode) {
 			submission = turn.NewID()
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		markConversationFailed(conversation, err)
+		return TurnResponse{}, err
 	}
 	if err := conversation.AddSubmission(modelMessage, request.Images, submission); err != nil {
 		writeTurnError(turnErrorWriter, err)
@@ -995,6 +1015,9 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		return TurnResponse{SessionID: conversation.Session.ID(), Reply: reply, RunID: runID, Mode: mode}, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return TurnResponse{}, err
+	}
 	if reply, handled, memoryErr := service.handleMemoryCommand(message, runID); handled {
 		if memoryErr != nil {
 			markConversationFailed(conversation, memoryErr)
@@ -1011,6 +1034,9 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		return TurnResponse{SessionID: conversation.Session.ID(), Reply: reply, RunID: runID}, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return TurnResponse{}, err
+	}
 	if reply, handled, commandErr := service.handleAgentCommand(ctx, message, conversation.Session.ID(), runRecorder); handled {
 		if commandErr != nil {
 			writeTurnError(turnErrorWriter, commandErr)
@@ -1154,6 +1180,9 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 			if options.ExternalContextSink != nil {
 				report = func(u extagent.ContextUsage) { options.ExternalContextSink(routedAgent, u) }
 			}
+			if err := ctx.Err(); err != nil {
+				return TurnResponse{}, err
+			}
 			result, err := service.externalBroker.SendTurn(ctx, extagent.TurnRequest{
 				ContextUsage:          report,
 				ExpectedSession:       request.queuedBinding,
@@ -1224,27 +1253,20 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 	for name, function := range mcpFunctions {
 		functions[name] = function
 	}
-	toolDefinitions, functions := toolsetForChatMode(mode, definitions, functions)
+	toolDefinitions := definitions
 	if groupCoordinator != nil {
 		if definition, ok := groupCoordinator.toolDefinition(); ok {
 			toolDefinitions = append(toolDefinitions, definition)
 			functions[groupConsultTool] = groupCoordinator.function()
 		}
 	}
-	var taskStore taskstate.Store
-	if mode == ChatModeRun && service.taskToolEnabled {
-		taskStore = conversation.Session
-	}
-	app := agent.NewWithOptions(service.client, effectiveModel, agent.Options{
-		EnableNativeWebSearch: true,
-
-		TaskStore:               taskStore,
-		Prompt:                  conversation.Prompt,
+	executor := appruntime.TurnExecutor{Client: service.client, Model: effectiveModel, TaskToolEnabled: service.taskToolEnabled, Options: agent.Options{
+		EnableNativeWebSearch:   true,
+		ReadOnly:                mode == ChatModeAsk,
 		APIType:                 service.apiType,
 		LogWriter:               logWriter,
 		ToolDefinitions:         toolDefinitions,
 		Functions:               functions,
-		Recorder:                conversation.Recorder(),
 		Stream:                  options.Stream,
 		WorkspaceRoot:           service.workspaceRoot,
 		ProgressWriter:          progressWriter,
@@ -1258,36 +1280,18 @@ func (service *Service) HandleTurnWithOptions(ctx context.Context, request TurnR
 		InvestigationRoundLimit: service.investigationRoundLimit,
 		Stage:                   options.Stage,
 		ReasoningEffort:         request.ReasoningEffort,
-		ServiceTier:             service.sessionServiceTier(conversation.Session),
 		Trace:                   runRecorder,
-	})
+	}}
 
 	maxTurns := service.maxTurns
 	if options.MaxIterations > 0 {
 		maxTurns = options.MaxIterations
 	}
-	turnResult, err := app.RunTurn(ctx, conversation.Messages, maxTurns)
-	result, updatedMessages, generation := turnResult.Reply, turnResult.Messages, turnResult.Generation
+	turnResult, err := executor.Execute(ctx, conversation, maxTurns)
+	result, generation := turnResult.Reply, turnResult.Generation
 	response = TurnResponse{SessionID: conversation.Session.ID(), Outcome: turnResult.Outcome, Mode: mode, ConversationType: conversationType}
 	if err != nil {
-		// The built-in agent already manages context; keep its returned working
-		// history as-is so failures do not drop investigation results.
-		if len(updatedMessages) > 0 {
-			conversation.Messages = updatedMessages
-		}
-		// Best effort: even a failed model/tool request may already have pruned a
-		// legacy oversized transcript into a safe working context for the retry.
-		_ = conversation.SaveWorkingContext()
 		writeTurnError(turnErrorWriter, err)
-		if markErr := conversation.Session.MarkTurnEnded(turnResult.Outcome); markErr != nil {
-			log.Printf("session finish failed: %v", markErr)
-		}
-		return response, err
-	}
-	conversation.Messages = updatedMessages
-	if err := service.finishConversationTurn(conversation, turnResult.Outcome, false); err != nil {
-		writeTurnError(turnErrorWriter, err)
-		markConversationFailed(conversation, err)
 		return response, err
 	}
 	writeTurnReply(logWriter, result, options.Stream)
@@ -1316,13 +1320,7 @@ func (service *Service) finishConversationTurn(conversation *appruntime.Conversa
 	if bound {
 		conversation.Messages = agent.BoundWorkingMessages(conversation.Messages, service.context)
 	}
-	if err := conversation.SaveWorkingContext(); err != nil {
-		return err
-	}
-	if conversation.Session == nil {
-		return nil
-	}
-	return conversation.Session.MarkTurnEnded(outcome)
+	return conversation.FinishTurn(&agent.TurnResult{Messages: conversation.Messages, Outcome: outcome}, nil)
 }
 
 func (service *Service) completeConversation(conversation *appruntime.Conversation) error {
@@ -1359,6 +1357,31 @@ func (service *Service) handleFeedbackCommand(message string, savedSession *sess
 		return "", true, err
 	}
 	return fmt.Sprintf("feedback recorded for %s: %s", feedback.RunID, feedback.Rating), true, nil
+}
+
+func subagentResult(task *subagent.Task) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "%s [%s]\n%s", task.ID, task.Status, task.Result)
+	switch task.PatchStatus {
+	case "failed":
+		fmt.Fprintf(&out, "\n执行已完成，补丁生成失败。工作树已保留在 %s。使用 /agent resume %s 重试生成。\n%s", task.WorktreePath, task.ID, task.Error)
+	case "empty":
+		out.WriteString("\n执行已完成，没有文件变更。")
+	case "applied":
+		out.WriteString("\n补丁已应用。")
+	default:
+		if task.Error != "" {
+			fmt.Fprintf(&out, "\n%s", task.Error)
+		}
+		if task.Status == subagent.StatusCompleted {
+			for _, a := range task.Artifacts {
+				if a.Kind == "git_diff" && a.Size > 0 {
+					fmt.Fprintf(&out, "\n补丁已生成，尚未应用。%s", a.Path)
+				}
+			}
+		}
+	}
+	return out.String()
 }
 
 func (service *Service) handleAgentCommand(ctx context.Context, message, sessionID string, recorder *apptrace.Recorder) (string, bool, error) {
@@ -1441,7 +1464,7 @@ func (service *Service) handleAgentCommand(ctx context.Context, message, session
 			return "", true, err
 		}
 		if action == "result" {
-			return fmt.Sprintf("%s [%s]\n%s\npatch: %s", task.ID, task.Status, task.Result, filepath.Join(service.workspaceRoot, ".agent", "subagents", task.ID, "diff.patch")), true, nil
+			return subagentResult(task), true, nil
 		}
 		content, _ := json.MarshalIndent(task, "", "  ")
 		return string(content), true, nil
@@ -1711,89 +1734,7 @@ func (service *Service) currentPromptSnapshot(model string) (agent.PromptSnapsho
 }
 
 func (service *Service) currentSessionContext(query string, initial string) (string, error) {
-	parts := make([]string, 0, 2)
-	if strings.TrimSpace(initial) != "" {
-		parts = append(parts, initial)
-	}
-	if snapshot := service.relevantStructuredMemory(query); snapshot != "" {
-		parts = append(parts, snapshot)
-	}
-	return strings.Join(parts, "\n\n"), nil
-}
-
-func (service *Service) relevantStructuredMemory(query string) string {
-	stores := uniqueMemoryStores(service.globalMemoryStore, service.memoryStore)
-	if len(stores) == 0 {
-		return ""
-	}
-	var entries []appmemory.Entry
-	var results []appmemory.Result
-	for _, store := range stores {
-		active, err := store.Active()
-		if err != nil {
-			return ""
-		}
-		entries = append(entries, active...)
-		found, err := store.Search(query, nil, 12)
-		if err != nil {
-			return ""
-		}
-		results = append(results, found...)
-	}
-	sort.Slice(entries, func(left, right int) bool {
-		if entries[left].Kind != entries[right].Kind {
-			return entries[left].Kind < entries[right].Kind
-		}
-		return entries[left].ID < entries[right].ID
-	})
-	sort.SliceStable(results, func(left, right int) bool {
-		if results[left].Score != results[right].Score {
-			return results[left].Score > results[right].Score
-		}
-		return results[left].Entry.ID < results[right].Entry.ID
-	})
-	var memory strings.Builder
-	memory.WriteString("# Relevant structured memory\n")
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		if entry.Kind != appmemory.KindDecision && entry.Kind != appmemory.KindUserPreference {
-			continue
-		}
-		line := fmt.Sprintf("- [%s/%s] %s\n", entry.ID, entry.Kind, entry.Content)
-		if memory.Len()+len(line) > 6000 {
-			break
-		}
-		memory.WriteString(line)
-		seen[entry.ID] = true
-	}
-	for _, result := range results {
-		if seen[result.Entry.ID] {
-			continue
-		}
-		line := fmt.Sprintf("- [%s/%s] %s\n", result.Entry.ID, result.Entry.Kind, result.Entry.Content)
-		if memory.Len()+len(line) > 6000 {
-			break
-		}
-		memory.WriteString(line)
-		seen[result.Entry.ID] = true
-	}
-	if memory.Len() <= len("# Relevant structured memory\n") {
-		return ""
-	}
-	return strings.TrimSpace(memory.String())
-}
-
-func uniqueMemoryStores(stores ...*appmemory.Store) []*appmemory.Store {
-	seen := map[*appmemory.Store]bool{}
-	out := make([]*appmemory.Store, 0, len(stores))
-	for _, store := range stores {
-		if store == nil || seen[store] {
-			continue
-		}
-		seen[store] = true
-		out = append(out, store)
-	}
-	return out
+	return appruntime.SessionContext(query, initial, service.globalMemoryStore, service.memoryStore), nil
 }
 
 type RuntimeLLMInfo struct {

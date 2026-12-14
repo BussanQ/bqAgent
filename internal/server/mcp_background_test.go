@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"bqagent/internal/mcp"
+	appruntime "bqagent/internal/runtime"
 	"bqagent/internal/tools"
 )
 
@@ -99,7 +100,7 @@ func TestServiceUsesMCPToolsAfterBackgroundDiscovery(t *testing.T) {
 	}
 	// The same chat-mode policy must still filter late-discovered tools.
 	defs, functions := discovery.Snapshot()
-	filtered, registry := toolsetForChatMode(ChatModeAsk, defs, functions)
+	filtered, registry := appruntime.ToolsForMode(true, defs, functions)
 	if len(filtered) != 0 || len(registry) != 0 {
 		t.Fatal("background tools bypassed ask-mode filtering")
 	}

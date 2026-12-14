@@ -91,6 +91,8 @@ type ContextConfig struct {
 }
 
 type promptUsageBaseline struct {
+	model            string
+	apiType          APIType
 	messageHashes    []string
 	requestShapeHash string
 	promptTokens     int
@@ -117,6 +119,7 @@ type StageConfig struct {
 }
 
 type Options struct {
+	ReadOnly bool
 	// EnableNativeWebSearch allows adding model-backed search to an explicitly
 	// supplied toolset. Default toolsets enable it automatically.
 	EnableNativeWebSearch bool
@@ -149,6 +152,7 @@ type Options struct {
 }
 
 type Agent struct {
+	readOnly           bool
 	webSearchAvailable func() bool
 
 	turnID                  string
@@ -194,8 +198,6 @@ func NewWithOptions(client ChatCompletionClient, model string, options Options) 
 	logWriter := synchronizeLogWriter(options.LogWriter)
 	progressWriter := synchronizeLogWriter(options.ProgressWriter)
 	tokenSink := synchronizeLogWriter(options.TokenSink)
-	client = instrumentChatCompletionClient(client, logWriter, progressWriter)
-	client = instrumentGenerationMetrics(client)
 
 	prompt := options.Prompt
 	if strings.TrimSpace(prompt.Stable) == "" {
@@ -203,6 +205,12 @@ func NewWithOptions(client ChatCompletionClient, model string, options Options) 
 	}
 	prompt = NewPromptSnapshot(prompt.Stable, prompt.SessionContext, model, options.APIType)
 	systemPrompt := prompt.Combined()
+	if client != nil && options.Trace != nil {
+		client = &instrumentedClient{inner: client, logWriter: logWriter, progressWriter: progressWriter, trace: options.Trace, stableHash: prompt.StableHash}
+	} else {
+		client = instrumentChatCompletionClient(client, logWriter, progressWriter)
+	}
+	client = instrumentGenerationMetrics(client)
 
 	definitions := options.ToolDefinitions
 	if definitions == nil {
@@ -226,7 +234,7 @@ func NewWithOptions(client ChatCompletionClient, model string, options Options) 
 		checkpointSaver = saver
 	}
 
-	app := &Agent{
+	app := &Agent{readOnly: options.ReadOnly,
 		turnID: options.TurnID, messageSink: options.MessageSink, taskRelation: options.TaskRelation,
 		taskStore:               options.TaskStore,
 		client:                  client,
@@ -366,14 +374,10 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		definitions := loopGuard.filterDefinitions(a.toolDefinitionsForRun())
 		completionOptions := ChatCompletionOptions{ReasoningEffort: a.reasoningEffort, ServiceTier: a.serviceTier}
 		completionOptions.PromptCache = buildPromptCacheOptions(a.apiType, a.model, a.prompt, definitions, completionOptions)
-		requestMessages, _, budgetErr := a.buildRequestMessagesWithTail(explorationCtx, messages, definitions, completionOptions, reviewTail)
+		requestMessages, history, budgetErr := a.buildTurnRequest(explorationCtx, messages, definitions, completionOptions, reviewTail)
 		if budgetErr != nil {
 			return "", updatedMessages, budgetErr
 		}
-		// Only the repair request sees the review. Keep it out of history,
-		// checkpoints and subsequent turns.
-		historyLen := len(requestMessages) - len(reviewTail)
-		history := requestMessages[:historyLen:historyLen]
 		reviewTail = nil
 		if recordErr := a.recordRequestTaskContext(messages, history); recordErr != nil {
 			return "", updatedMessages, recordErr
@@ -384,7 +388,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			message    AssistantMessage
 			requestErr error
 		)
-		modelStartedAt := time.Now()
 		state := turnRun(ctx)
 		itemID := state.newItem()
 		var streamedText strings.Builder
@@ -430,40 +433,6 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			message, requestErr = a.client.CreateChatCompletion(explorationCtx, a.model, requestMessages, definitions)
 		}
 		a.rememberServerPromptUsage(requestMessages, definitions, completionOptions, message.Usage.PromptTokens)
-		if a.trace != nil {
-			usage := message.Usage
-			if usage.TotalTokens == 0 {
-				usage.PromptTokens = estimateMessagesTokens(requestMessages)
-				usage.CompletionTokens = maxInt(1, len(message.DisplayContent())/4)
-				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-				usage.Estimated = true
-			}
-			requestMetadata := message.Request
-			if requestErr != nil {
-				requestMetadata = ProviderRequestMetadataFromError(requestErr)
-			}
-			cacheMode := requestMetadata.CacheMode
-			if cacheMode == "" {
-				cacheMode = completionOptions.PromptCache.Mode
-			}
-			traceRecoveries := make([]apptrace.ModelRecovery, 0, len(requestMetadata.Recoveries))
-			for _, recovery := range requestMetadata.Recoveries {
-				traceRecoveries = append(traceRecoveries, apptrace.ModelRecovery{
-					Kind: recovery.Kind, Attempt: recovery.Attempt, Category: string(recovery.Category),
-					StatusCode: recovery.StatusCode, DelayMS: recovery.Delay.Milliseconds(),
-				})
-			}
-			a.trace.ModelCallWithMetadata(apptrace.HashJSON(requestMessages), apptrace.TokenUsage{
-				PromptTokens: usage.PromptTokens, CompletionTokens: usage.CompletionTokens,
-				CachedPromptTokens: usage.CachedPromptTokens, CacheWritePromptTokens: usage.CacheWritePromptTokens,
-				TotalTokens: usage.TotalTokens, Estimated: usage.Estimated,
-			}, time.Since(modelStartedAt), requestErr, apptrace.ModelCallMetadata{
-				RetryCount: requestMetadata.RetryCount, ReasoningDowngraded: requestMetadata.ReasoningDowngraded,
-				ReasoningDowngradeSource: requestMetadata.ReasoningDowngradeSource, Recoveries: traceRecoveries,
-				StablePromptHash: a.prompt.StableHash, ToolSetHash: apptrace.HashJSON(definitions),
-				CacheMode: cacheMode, CacheDowngradeReason: requestMetadata.CacheDowngradeReason,
-			})
-		}
 		if requestErr == nil {
 			requestErr = ctx.Err()
 		}
@@ -500,15 +469,22 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		}
 
 		requestMessage := message.RequestMessage()
-		updatedMessages = append(updatedMessages, requestMessage)
-		if err := a.recordMessages(requestMessage); err != nil {
-			return "", updatedMessages, err
+		// Final candidates remain private until the delivery checks have settled.
+		// A crash during review must never turn a draft into the last accepted reply.
+		continuation := ""
+		if len(message.ToolCalls) == 0 && !truncatedToolBatch {
+			continuation = a.continuationReason(ctx, message)
 		}
-		messages = updatedMessages
+		candidate := len(message.ToolCalls) == 0 && !truncatedToolBatch && message.Content != nil && strings.TrimSpace(message.FinalContent()) != "" && continuation == ""
+		if !candidate {
+			updatedMessages = append(updatedMessages, requestMessage)
+			if err := a.recordMessages(requestMessage); err != nil {
+				return "", updatedMessages, err
+			}
+			messages = updatedMessages
+		}
 
-		if a.stream && len(message.ToolCalls) == 0 {
-			// content already streamed via onChunk; skip log line
-		} else {
+		if !candidate && (!a.stream || len(message.ToolCalls) > 0) {
 			a.logf("[Agent] %s\n", message.DisplayContent())
 		}
 		if truncatedToolBatch {
@@ -522,26 +498,39 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			}
 			if truncatedToolRecoveries > maxTruncatedToolRecoveries {
 				setTurnStop(ctx, turn.Blocked, "tool_output_truncated")
-				return truncatedToolRecoveryStoppedMessage, updatedMessages, nil
+				return a.finishWithText(ctx, updatedMessages, truncatedToolRecoveryStoppedMessage)
 			}
 			continue
 		}
 		truncatedToolRecoveries = 0
 		if len(message.ToolCalls) == 0 {
 			canContinue := iteration+1 < maxIterations && a.stageBoundaryReason(iteration+1, explorationCtx) == ""
+			// A candidate followed by another input is commentary, regardless
+			// of whether that input arrived before or during review.
+			mergeInput := func(pending []turn.Input, text string) error {
+				if candidate {
+					requestMessage["phase"] = "commentary"
+					if err := a.recordMessages(requestMessage); err != nil {
+						inputs.Restore(pending)
+						return err
+					}
+					updatedMessages = append(updatedMessages, requestMessage)
+				}
+				state.emit(itemID, "message.completed", "commentary", text)
+				loopGuard.investigation.reset()
+				next, mergeErr := a.appendTurnInputs(ctx, updatedMessages, pending, true)
+				messages, updatedMessages = next, next
+				return mergeErr
+			}
 			if inputs != nil && canContinue {
 				if pending := inputs.TakeSteering(); len(pending) > 0 {
-					state.emit(itemID, "message.completed", "commentary", contentText(message.Content))
-					loopGuard.investigation.reset()
-					updatedMessages, err = a.appendTurnInputs(ctx, updatedMessages, pending, true)
-					messages = updatedMessages
-					if err != nil {
+					if err := mergeInput(pending, contentText(message.Content)); err != nil {
 						return "", updatedMessages, err
 					}
 					continue
 				}
 			}
-			if reason := a.continuationReason(ctx, message); reason != "" {
+			if reason := continuation; reason != "" {
 				if strings.TrimSpace(message.FinalContent()) != "" {
 					emptyFinalRecoveries = 0
 				}
@@ -558,25 +547,39 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 			finalContent := message.FinalContent()
 			if message.Content != nil && strings.TrimSpace(finalContent) != "" {
 				var reviewErr error
-				if state.canAcceptFollowUp() {
+				if state.canAcceptFollowUp() && (!a.readOnly || len(deliveryOutputs(state.deliveryInputs())) == 0) {
 					var fileFailure, reviewFeedback string
 					if outputErr := a.checkRequestedOutputFiles(explorationCtx); outputErr != nil {
-						fileFailure = "交付文件检查未通过，任务尚未完成：" + outputErr.Error()
+						if errors.Is(outputErr, errOutputCheckLimit) {
+							reviewErr = outputErr
+						} else {
+							fileFailure = "交付文件检查未通过，任务尚未完成：" + outputErr.Error()
+							state.noteFileFailure(outputErr)
+						}
 					} else {
+						state.fileFailures = 0
 						reviewFeedback, reviewErr = a.reviewDelivery(explorationCtx, finalContent)
 					}
 					if err := ctx.Err(); err != nil {
-						return "", updatedMessages, err
+						state.emit(itemID, "message.completed", "commentary", "")
+						return "", updatedMessages, errors.Join(err, a.auditCandidate(state, itemID, "interrupted", requestMessage))
 					}
 					if explorationCtx.Err() != nil {
-						state.emit(itemID, "message.completed", "commentary", finalContent)
+						if err := a.auditCandidate(state, itemID, "interrupted", requestMessage); err != nil {
+							return "", updatedMessages, err
+						}
+						state.emit(itemID, "message.completed", "commentary", "")
 						return a.finishStageCheckpoint(ctx, updatedMessages, a.stageBoundaryReason(iteration+1, explorationCtx), actualIterations)
 					}
 					if fileFailure != "" || reviewFeedback != "" {
-						state.emit(itemID, "message.completed", "commentary", finalContent)
+						state.rejectedItem = itemID
+						if err := a.auditCandidate(state, itemID, "rejected", requestMessage); err != nil {
+							return "", updatedMessages, err
+						}
+						state.emit(itemID, "message.completed", "commentary", "")
 						stopReply, progress := fileFailure, fileFailure
 						if reviewFeedback != "" {
-							reviewTail = []map[string]any{{"role": "developer", "content": reviewFeedback}}
+							reviewTail = []map[string]any{requestMessage, {"role": "developer", "content": reviewFeedback}}
 							stopReply = "已达到本轮执行上限，部分任务要求尚未确认完成。"
 							progress = "正在补充核验交付结果…"
 						} else {
@@ -589,13 +592,18 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 						if reason := a.stageBoundaryReason(iteration+1, explorationCtx); reason != "" {
 							return a.finishStageCheckpoint(ctx, updatedMessages, reason, actualIterations)
 						}
-						if iteration+1 >= maxIterations {
-							setTurnStop(ctx, turn.BudgetLimited, "max_iterations")
-							return stopReply, updatedMessages, nil
+						limitReason := ""
+						switch {
+						case iteration+1 >= maxIterations:
+							limitReason = "max_iterations"
+						case state.fileFailures >= a.stageConfig.RepeatedFailureLimit:
+							limitReason = "delivery_file_limit"
+						case state.reviewFailures >= a.stageConfig.RepeatedFailureLimit:
+							limitReason = "delivery_review_limit"
 						}
-						if state.reviewFailures >= a.stageConfig.RepeatedFailureLimit {
-							setTurnStop(ctx, turn.BudgetLimited, "delivery_review_limit")
-							return stopReply, updatedMessages, nil
+						if limitReason != "" {
+							setTurnStop(ctx, turn.BudgetLimited, limitReason)
+							return a.finishWithText(ctx, updatedMessages, stopReply)
 						}
 						a.writeProgress(progress)
 						continue
@@ -603,15 +611,20 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 				}
 				if inputs != nil && canContinue && state.canAcceptFollowUp() {
 					if pending := inputs.Finish(); len(pending) > 0 {
-						state.emit(itemID, "message.completed", "commentary", finalContent)
-						loopGuard.investigation.reset()
-						updatedMessages, err = a.appendTurnInputs(ctx, updatedMessages, pending, true)
-						messages = updatedMessages
-						if err != nil {
+						if err := mergeInput(pending, finalContent); err != nil {
 							return "", updatedMessages, err
 						}
 						continue
 					}
+				}
+				if candidate {
+					if !a.stream {
+						a.logf("[Agent] %s\n", message.DisplayContent())
+					}
+					if err := a.recordFinal(state, itemID, "", requestMessage); err != nil {
+						return "", updatedMessages, err
+					}
+					updatedMessages = append(updatedMessages, requestMessage)
 				}
 				if state != nil {
 					state.finalItem = itemID
@@ -655,105 +668,39 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		guardAction := loopGuardAction{}
 		loopGuard.investigation.beginRound()
 		var batchImages []tools.ToolImage
-		if recoveredToolCalls || a.hasSpecialToolCalls(message.ToolCalls) {
-			recoveredSuccesses := map[string]bool{}
-			for _, toolCall := range message.ToolCalls {
-				parsedArguments, err := parseArguments(toolCall.Function.Arguments)
-				if err != nil {
-					result := fmt.Sprintf("Error: Invalid JSON arguments for tool %q: %v", toolCall.Function.Name, err)
-					guardAction = guardAction.merge(loopGuard.observeTool(toolCall, result))
-					a.emitToolResult(toolCall, result, 0, true)
-					toolMessage, recordErr := a.appendToolMessage(updatedMessages, toolCall.ID, result)
-					updatedMessages = toolMessage
-					if recordErr != nil {
-						return "", updatedMessages, recordErr
-					}
-					messages = updatedMessages
-					continue
-				}
-				a.logf("[Tool] %s(%v)\n", toolCall.Function.Name, parsedArguments)
-
-				_, ok := parsedArguments.(map[string]any)
-				if !ok {
-					result := fmt.Sprintf("Error: Tool arguments for %q must decode to a JSON object", toolCall.Function.Name)
-					guardAction = guardAction.merge(loopGuard.observeTool(toolCall, result))
-					a.emitToolResult(toolCall, result, 0, true)
-					toolMessage, recordErr := a.appendToolMessage(updatedMessages, toolCall.ID, result)
-					updatedMessages = toolMessage
-					if recordErr != nil {
-						return "", updatedMessages, recordErr
-					}
-					messages = updatedMessages
-					continue
-				}
-
-				_, toolResult, images := a.runRegularToolCallWithImages(explorationCtx, toolCall)
-				batchImages = append(batchImages, images...)
-				continuations.observe(toolCall, toolResult)
-				var action loopGuardAction
-				if recoveredToolCalls {
-					action = loopGuard.observeRecoveredTool(toolCall, toolResult, recoveredSuccesses)
-				} else {
-					action = loopGuard.observeTool(toolCall, toolResult)
-				}
-				if action.recoveryPrompt != "" {
-					toolResult = toolResult + "\n\nRecovery instruction: " + action.recoveryPrompt
-				}
-				updatedToolMessages, recordErr := a.appendToolMessage(updatedMessages, toolCall.ID, toolResult)
-				updatedMessages = updatedToolMessages
-				messages = updatedMessages
-				if recordErr != nil {
-					return "", updatedMessages, recordErr
-				}
-				if err := ctx.Err(); err != nil {
-					// Record cancellation for the remaining calls as well, preserving
-					// complete tool-call/result pairs without executing their functions.
-					continue
-				}
-				// Finish a recovered batch before checkpointing so no split call
-				// is silently dropped or left without its result in history.
-				if action.checkpointReason != "" && !recoveredToolCalls {
-					if updatedMessages, recordErr = a.appendToolImages(updatedMessages, batchImages); recordErr != nil {
-						return "", updatedMessages, recordErr
-					}
-					setTurnStop(ctx, turn.Blocked, action.checkpointReason)
-					return a.finishStageCheckpoint(ctx, updatedMessages, action.checkpointReason, actualIterations)
-				}
-				guardAction = guardAction.merge(action)
+		var parallel []toolResult
+		if !recoveredToolCalls && len(message.ToolCalls) > 1 && !a.hasSpecialToolCalls(message.ToolCalls) {
+			parallel = a.runReadBatch(explorationCtx, message.ToolCalls)
+		}
+		recoveredSuccesses := map[string]bool{}
+		for i, call := range message.ToolCalls {
+			var item toolResult
+			switch {
+			case parallel != nil:
+				item = parallel[i]
+			case guardAction.checkpointReason != "" && !recoveredToolCalls && ctx.Err() == nil:
+				item.content = "Error: skipped after loop protection stopped this batch"
+				a.emitToolResult(call, item.content, 0, true)
+			default:
+				_, item.content, item.images = a.runRegularToolCallWithImages(explorationCtx, call)
 			}
-		} else {
-			results := make([]string, len(message.ToolCalls))
-			resultImages := make([][]tools.ToolImage, len(message.ToolCalls))
-			semaphore := make(chan struct{}, maxParallelTools)
-			var waitGroup sync.WaitGroup
-			for index, toolCall := range message.ToolCalls {
-				waitGroup.Add(1)
-				go func(index int, toolCall ToolCall) {
-					defer waitGroup.Done()
-					semaphore <- struct{}{}
-					defer func() { <-semaphore }()
-					_, content, images := a.runRegularToolCallWithImages(explorationCtx, toolCall)
-					results[index] = content
-					resultImages[index] = images
-				}(index, toolCall)
+			batchImages = append(batchImages, item.images...)
+			continuations.observe(call, item.content)
+			var action loopGuardAction
+			if recoveredToolCalls {
+				action = loopGuard.observeRecoveredTool(call, item.content, recoveredSuccesses)
+			} else {
+				action = loopGuard.observeTool(call, item.content)
 			}
-			waitGroup.Wait()
-
-			for index, toolCall := range message.ToolCalls {
-				continuations.observe(toolCall, results[index])
-				action := loopGuard.observeTool(toolCall, results[index])
-				if action.recoveryPrompt != "" {
-					results[index] = results[index] + "\n\nRecovery instruction: " + action.recoveryPrompt
-				}
-				updatedToolMessages, recordErr := a.appendToolMessage(updatedMessages, toolCall.ID, results[index])
-				updatedMessages = updatedToolMessages
-				messages = updatedMessages
-				if recordErr != nil {
-					return "", updatedMessages, recordErr
-				}
-				guardAction = guardAction.merge(action)
-				batchImages = append(batchImages, resultImages[index]...)
+			if action.recoveryPrompt != "" {
+				item.content += "\n\nRecovery instruction: " + action.recoveryPrompt
 			}
+			updatedMessages, err = a.appendToolMessage(updatedMessages, call.ID, item.content)
+			messages = updatedMessages
+			if err != nil {
+				return "", updatedMessages, err
+			}
+			guardAction = guardAction.merge(action)
 		}
 		updatedMessages, err = a.appendToolImages(updatedMessages, batchImages)
 		messages = updatedMessages
@@ -785,7 +732,7 @@ func (a *Agent) runConversation(ctx context.Context, messages []map[string]any, 
 		return a.finishStageCheckpoint(ctx, updatedMessages, fmt.Sprintf("maximum turn iterations reached (%d)", maxIterations), actualIterations)
 	}
 	setTurnStop(ctx, turn.BudgetLimited, "max_iterations")
-	return fmt.Sprintf("Agent stopped: reached maximum of %d iterations without completing.", maxIterations), updatedMessages, nil
+	return a.finishWithText(ctx, updatedMessages, fmt.Sprintf("Agent stopped: reached maximum of %d iterations without completing.", maxIterations))
 }
 
 func (a *Agent) recordMessages(messages ...map[string]any) error {

@@ -354,8 +354,8 @@ func TestSessionSaveWorkingContextFullModePreservesTranscript(t *testing.T) {
 
 func TestSessionStoreMaintainsExistingCompactSessions(t *testing.T) {
 	root := t.TempDir()
-	fullStore := NewStore(root, Options{TranscriptMode: TranscriptModeFull, OutputMaxBytes: 32})
-	compact, err := fullStore.Create(CreateOptions{Task: "compact me"})
+	source := NewStore(root, Options{TranscriptMode: TranscriptModeCompact, OutputMaxBytes: 32})
+	compact, err := source.Create(CreateOptions{Task: "compact me"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +363,7 @@ func TestSessionStoreMaintainsExistingCompactSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	working := []map[string]any{{"role": "assistant", "content": "working summary"}}
-	if err := compact.SaveWorkingMessages(working); err != nil {
+	if err := writeMessagesJSONL(compact.WorkingMessagesPath(), working); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(compact.OutputPath(), []byte("old-line-that-will-be-removed\nlatest-line\n"), 0o644); err != nil {
@@ -373,21 +373,21 @@ func TestSessionStoreMaintainsExistingCompactSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	running, err := fullStore.Create(CreateOptions{Task: "running"})
+	running, err := source.Create(CreateOptions{Task: "running"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := running.RecordMessage(map[string]any{"role": "user", "content": "keep running raw"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := running.SaveWorkingMessages(working); err != nil {
+	if err := writeMessagesJSONL(running.WorkingMessagesPath(), working); err != nil {
 		t.Fatal(err)
 	}
 	if err := running.MarkRunning(); err != nil {
 		t.Fatal(err)
 	}
 
-	invalid, err := fullStore.Create(CreateOptions{Task: "invalid"})
+	invalid, err := source.Create(CreateOptions{Task: "invalid"})
 	if err != nil {
 		t.Fatal(err)
 	}

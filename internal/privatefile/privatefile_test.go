@@ -96,3 +96,34 @@ func TestMkdirAllLeavesExistingParentsUnchanged(t *testing.T) {
 	assertMode(t, parent, 0o755)
 	assertMode(t, child, DirMode)
 }
+
+func TestTryLockFileSharedReadersExcludeWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lease")
+	open := func() *os.File {
+		t.Helper()
+		f, err := OpenFile(path, os.O_CREATE|os.O_RDWR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	a, b, w := open(), open(), open()
+	if err := TryLockFile(a, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := TryLockFile(b, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := TryLockFile(w, true); err != ErrLockBusy {
+		t.Fatal(err)
+	}
+	a.Close()
+	if err := TryLockFile(w, true); err != ErrLockBusy {
+		t.Fatal(err)
+	}
+	b.Close()
+	if err := TryLockFile(w, true); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -195,6 +195,7 @@ func (a *Agent) reviewDelivery(ctx context.Context, draft string) (string, error
 		return "", errors.New("复核请求超出上下文预算")
 	}
 	ctx = context.WithValue(ctx, modelProgressLabelKey{}, "正在逐项核对交付依据和证据…")
+	ctx = context.WithValue(ctx, modelPurposeKey{}, "review")
 	ctx = context.WithValue(ctx, internalGenerationKey{}, true)
 	// Retry a malformed review once, with the same candidate and no tools.
 	// Transport retries are already handled by the provider client.

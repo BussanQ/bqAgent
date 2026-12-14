@@ -271,17 +271,17 @@ func (channel *WebUIChannel) handleAsset(writer http.ResponseWriter, request *ht
 	_, _ = writer.Write(data)
 }
 
-func (channel *WebUIChannel) resolveService(workspaceID string) (*Service, WorkspaceInfo, error) {
+func (channel *WebUIChannel) resolveService(ctx context.Context, workspaceID string) (*Service, WorkspaceInfo, func(), error) {
 	if channel == nil || channel.service == nil {
-		return nil, WorkspaceInfo{}, fmt.Errorf("service is unavailable")
+		return nil, WorkspaceInfo{}, nil, fmt.Errorf("service is unavailable")
 	}
 	if channel.workspaces == nil {
 		if strings.TrimSpace(workspaceID) != "" {
-			return nil, WorkspaceInfo{}, os.ErrNotExist
+			return nil, WorkspaceInfo{}, nil, os.ErrNotExist
 		}
-		return channel.service, WorkspaceInfo{}, nil
+		return channel.service, WorkspaceInfo{}, func() {}, nil
 	}
-	return channel.workspaces.Resolve(workspaceID)
+	return channel.workspaces.Acquire(ctx, workspaceID)
 }
 
 func (channel *WebUIChannel) Start(ctx context.Context) { channel.lifetime = ctx }
@@ -524,11 +524,12 @@ func (channel *WebUIChannel) handleStreamChat(writer http.ResponseWriter, reques
 		writeError(writer, status, chatResponse{Error: err.Error()})
 		return
 	}
-	service, workspaceInfo, err := channel.resolveService(turnRequest.WorkspaceID)
+	service, workspaceInfo, releaseWorkspace, err := channel.resolveService(request.Context(), turnRequest.WorkspaceID)
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: "workspace not found"})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 	turnRequest.TurnID = strings.TrimSpace(turnRequest.TurnID)
 	if turnRequest.TurnID == "" {
 		turnRequest.TurnID = turn.NewID()
@@ -556,11 +557,12 @@ func (channel *WebUIChannel) handleWebTurn(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	q := r.URL.Query()
-	service, _, err := channel.resolveService(q.Get("workspace_id"))
+	service, _, releaseWorkspace, err := channel.resolveService(r.Context(), q.Get("workspace_id"))
 	if err != nil {
-		writeError(w, 404, chatResponse{Error: "workspace not found"})
+		writeWorkspaceError(w, err)
 		return
 	}
+	defer releaseWorkspace()
 	w.Header().Set("Cache-Control", "no-store")
 	id := q.Get("turn_id")
 	if id == "" {
@@ -716,7 +718,7 @@ func (channel *WebUIChannel) runWebTurn(ctx context.Context, service *Service, w
 		TurnID:                    response.TurnID, Outcome: response.Outcome,
 		SessionID:        response.SessionID,
 		RunID:            response.RunID,
-		Reply:            sanitizeChannelReply(response.Reply),
+		Reply:            SanitizeChannelReply(response.Reply),
 		ReplyKind:        response.ReplyKind,
 		APIType:          string(response.APIType),
 		Model:            response.Model,

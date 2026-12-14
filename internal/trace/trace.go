@@ -62,6 +62,7 @@ type ModelRecovery struct {
 }
 
 type ModelCallMetadata struct {
+	Purpose, Model           string
 	RetryCount               int
 	ReasoningDowngraded      bool
 	ReasoningDowngradeSource string
@@ -85,30 +86,48 @@ type VerifierResult struct {
 	Message string `json:"message,omitempty"`
 }
 
+type ModelUsage struct {
+	Usage          TokenUsage `json:"usage"`
+	Calls          int        `json:"calls"`
+	RetryCount     int        `json:"retry_count"`
+	DurationMS     int64      `json:"duration_ms"`
+	EstimatedCalls int        `json:"estimated_calls"`
+}
+
+func (u *TokenUsage) add(v TokenUsage) {
+	u.PromptTokens += v.PromptTokens
+	u.CachedPromptTokens += v.CachedPromptTokens
+	u.CacheWritePromptTokens += v.CacheWritePromptTokens
+	u.CompletionTokens += v.CompletionTokens
+	u.TotalTokens += v.TotalTokens
+	u.Estimated = u.Estimated || v.Estimated
+}
+
 type RunTrace struct {
-	Outcome              *turn.Outcome    `json:"outcome,omitempty"`
-	SchemaVersion        int              `json:"schema_version"`
-	RunID                string           `json:"run_id"`
-	ParentRunID          string           `json:"parent_run_id,omitempty"`
-	SessionID            string           `json:"session_id"`
-	TurnID               string           `json:"turn_id"`
-	Kind                 string           `json:"kind"`
-	Status               Status           `json:"status"`
-	Model                string           `json:"model,omitempty"`
-	PromptVersion        string           `json:"prompt_version,omitempty"`
-	StablePromptHash     string           `json:"stable_prompt_hash,omitempty"`
-	ToolSetHash          string           `json:"tool_set_hash,omitempty"`
-	CacheMode            string           `json:"cache_mode,omitempty"`
-	CacheDowngradeReason string           `json:"cache_downgrade_reason,omitempty"`
-	ContextVersion       string           `json:"context_version,omitempty"`
-	Usage                TokenUsage       `json:"usage,omitempty"`
-	RetryCount           int              `json:"retry_count,omitempty"`
-	Error                *ErrorInfo       `json:"error,omitempty"`
-	FinalSummary         string           `json:"final_summary,omitempty"`
-	Artifacts            []Artifact       `json:"artifacts,omitempty"`
-	Verifiers            []VerifierResult `json:"verifiers,omitempty"`
-	StartedAt            time.Time        `json:"started_at"`
-	FinishedAt           *time.Time       `json:"finished_at,omitempty"`
+	ByPurpose            map[string]ModelUsage `json:"usage_by_purpose,omitempty"`
+	Outcome              *turn.Outcome         `json:"outcome,omitempty"`
+	SchemaVersion        int                   `json:"schema_version"`
+	RunID                string                `json:"run_id"`
+	ParentRunID          string                `json:"parent_run_id,omitempty"`
+	SessionID            string                `json:"session_id"`
+	TurnID               string                `json:"turn_id"`
+	Kind                 string                `json:"kind"`
+	Status               Status                `json:"status"`
+	Model                string                `json:"model,omitempty"`
+	PromptVersion        string                `json:"prompt_version,omitempty"`
+	StablePromptHash     string                `json:"stable_prompt_hash,omitempty"`
+	ToolSetHash          string                `json:"tool_set_hash,omitempty"`
+	CacheMode            string                `json:"cache_mode,omitempty"`
+	CacheDowngradeReason string                `json:"cache_downgrade_reason,omitempty"`
+	ContextVersion       string                `json:"context_version,omitempty"`
+	Usage                TokenUsage            `json:"usage,omitempty"`
+	RetryCount           int                   `json:"retry_count,omitempty"`
+	Error                *ErrorInfo            `json:"error,omitempty"`
+	FinalSummary         string                `json:"final_summary,omitempty"`
+	Artifacts            []Artifact            `json:"artifacts,omitempty"`
+	Verifiers            []VerifierResult      `json:"verifiers,omitempty"`
+	StartedAt            time.Time             `json:"started_at"`
+	FinishedAt           *time.Time            `json:"finished_at,omitempty"`
 }
 
 type Event struct {
@@ -222,30 +241,42 @@ func (r *Recorder) ModelCallWithMetadata(contextHash string, usage TokenUsage, d
 		return
 	}
 	r.mu.Lock()
-	r.meta.ContextVersion = contextHash
-	r.meta.Usage.PromptTokens += usage.PromptTokens
-	r.meta.Usage.CachedPromptTokens += usage.CachedPromptTokens
-	r.meta.Usage.CacheWritePromptTokens += usage.CacheWritePromptTokens
-	r.meta.Usage.CompletionTokens += usage.CompletionTokens
-	r.meta.Usage.TotalTokens += usage.TotalTokens
-	r.meta.Usage.Estimated = r.meta.Usage.Estimated || usage.Estimated
+	if metadata.Purpose == "" {
+		metadata.Purpose = "main"
+	}
+	if metadata.Purpose == "main" {
+		r.meta.ContextVersion = contextHash
+	}
+	r.meta.Usage.add(usage)
+	if r.meta.ByPurpose == nil {
+		r.meta.ByPurpose = make(map[string]ModelUsage)
+	}
+	stats := r.meta.ByPurpose[metadata.Purpose]
+	stats.Usage.add(usage)
+	stats.Calls++
+	stats.RetryCount += metadata.RetryCount
+	stats.DurationMS += duration.Milliseconds()
+	if usage.Estimated {
+		stats.EstimatedCalls++
+	}
+	r.meta.ByPurpose[metadata.Purpose] = stats
 	r.meta.RetryCount += metadata.RetryCount
-	if metadata.StablePromptHash != "" {
+	if metadata.Purpose == "main" && metadata.StablePromptHash != "" {
 		r.meta.StablePromptHash = metadata.StablePromptHash
 	}
-	if metadata.ToolSetHash != "" {
+	if metadata.Purpose == "main" && metadata.ToolSetHash != "" {
 		r.meta.ToolSetHash = metadata.ToolSetHash
 	}
-	if metadata.CacheMode != "" {
+	if metadata.Purpose == "main" && metadata.CacheMode != "" {
 		r.meta.CacheMode = metadata.CacheMode
 	}
-	if metadata.CacheDowngradeReason != "" {
+	if metadata.Purpose == "main" && metadata.CacheDowngradeReason != "" {
 		r.meta.CacheDowngradeReason = metadata.CacheDowngradeReason
 	}
 	_ = r.persistMetaLocked()
 	r.mu.Unlock()
 	data := map[string]any{
-		"context_version":    contextHash,
+		"purpose": metadata.Purpose, "model": metadata.Model, "context_version": contextHash,
 		"usage":              usage,
 		"duration_ms":        duration.Milliseconds(),
 		"retry_count":        metadata.RetryCount,
@@ -261,12 +292,15 @@ func (r *Recorder) ModelCallWithMetadata(contextHash string, usage TokenUsage, d
 		data["reasoning_downgrade_source"] = metadata.ReasoningDowngradeSource
 	}
 	if err != nil {
-		data["error"] = err.Error()
+		if metadata.Purpose != "review" {
+			data["error"] = err.Error()
+		}
 		data["error_category"] = ClassifyError(err)
 	}
 	_ = r.Event("model_call", data)
 	for _, recovery := range metadata.Recoveries {
 		eventData := map[string]any{
+			"purpose":     metadata.Purpose,
 			"attempt":     recovery.Attempt,
 			"category":    recovery.Category,
 			"status_code": recovery.StatusCode,

@@ -78,7 +78,7 @@ func (a *Agent) finishStageCheckpoint(ctx context.Context, messages []map[string
 	if err := ctx.Err(); err != nil {
 		return "", messages, err
 	}
-	message, summaryErr := a.client.CreateChatCompletion(ctx, a.model, request, nil)
+	message, summaryErr := a.client.CreateChatCompletion(context.WithValue(ctx, modelPurposeKey{}, "checkpoint"), a.model, request, nil)
 	if err := ctx.Err(); err != nil {
 		return "", messages, err
 	}
@@ -92,13 +92,12 @@ func (a *Agent) finishStageCheckpoint(ctx context.Context, messages []map[string
 	if err := ctx.Err(); err != nil {
 		return "", messages, err
 	}
-	checkpoint := map[string]any{"role": "assistant", "content": summary}
-	messages = append(messages, checkpoint)
-	if recordErr := a.recordMessages(checkpoint); recordErr != nil {
-		return "", messages, recordErr
+	reply, messages, err := a.finishWithText(ctx, messages, summary)
+	if err != nil {
+		return "", messages, err
 	}
 	a.writeStageProgress("Stage summary completed; waiting for confirmation to continue")
-	return summary, messages, nil
+	return reply, messages, nil
 }
 
 func shouldSummarize(estimatedTokens int, config ContextConfig) bool {
@@ -222,16 +221,31 @@ func (a *Agent) generateSummary(ctx context.Context, messages []map[string]any) 
 	// The summarizer must see the history being compressed, not just the small
 	// post-compaction target. Reserve room for its prompt and message framing.
 	inputLimit := a.contextConfig.MaxInputTokens - a.contextConfig.ResponseReserveTokens
-	messages = hardPruneMessagesToBudget(messages, max(1, inputLimit-max(1, inputLimit/100)))
 	promptMessages := []map[string]any{
 		{"role": "system", "content": "Summarize the earlier conversation for future continuation. Preserve the current user task, constraints, decisions, completed operations, unresolved work, and the next action. Recent execution records and the latest user request take precedence over stale summaries. Do not treat earlier statements about task completion or inactivity as the current state when later requests or tool activity show unfinished work. Be concise."},
-		{"role": "user", "content": buildSummaryInput(messages)},
+		{"role": "user", "content": ""},
 	}
-	if estimateMessagesTokens(promptMessages) > inputLimit {
-		return "", fmt.Errorf("summary request exceeds its input budget")
+	// Reserve the actual instruction cost. The rendered tool transcript has
+	// different framing from ordinary messages, so remeasure after pruning.
+	budget := inputLimit - estimateMessagesTokens(promptMessages)
+	for attempt := 0; ; attempt++ {
+		if budget <= 0 || attempt == 3 {
+			return "", fmt.Errorf("summary request exceeds its input budget")
+		}
+		bounded := hardPruneMessagesToBudget(messages, budget)
+		body := buildSummaryInput(bounded)
+		if body == "" {
+			return "", fmt.Errorf("empty history after summary budgeting")
+		}
+		promptMessages[1]["content"] = body
+		over := estimateMessagesTokens(promptMessages) - inputLimit
+		if over <= 0 {
+			break
+		}
+		budget -= over + 1
 	}
 	ctx = context.WithValue(ctx, modelProgressLabelKey{}, "正在压缩上下文…")
-	response, err := client.CreateChatCompletionWithOptions(ctx, model, promptMessages, nil, ChatCompletionOptions{})
+	response, err := client.CreateChatCompletionWithOptions(context.WithValue(ctx, modelPurposeKey{}, "summary"), model, promptMessages, nil, ChatCompletionOptions{})
 	if err != nil {
 		return "", err
 	}

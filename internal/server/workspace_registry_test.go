@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"bqagent/internal/globalconfig"
 	"bqagent/internal/session"
 	apptrace "bqagent/internal/trace"
 )
@@ -314,5 +315,173 @@ func TestWebUIWorkspaceSelectionRoutesFileExplorer(t *testing.T) {
 	}
 	if status := webUIRequestStatus(t, http.MethodGet, apiServer.URL+"/api/v1/status?workspace_id=missing"); status != http.StatusNotFound {
 		t.Fatalf("unknown workspace status = %d, want 404", status)
+	}
+}
+
+func TestWorkspaceEvictionProtectsRequestsTurnsQueuesAndReplay(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	defaultCloser := &trackingCloser{}
+	var closers []*trackingCloser
+	registry, err := NewWorkspaceRegistry(WorkspaceRegistryOptions{DefaultRoot: root, DefaultService: &Service{}, DefaultCloser: defaultCloser, Factory: func(context.Context, string) (*Service, io.Closer, error) {
+		closer := &trackingCloser{}
+		closers = append(closers, closer)
+		return &Service{activeTurns: newActiveTurnRegistry(), webTurns: &webTurnRegistry{}}, closer, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.Close()
+	info, err := registry.Open(t.Context(), registry.Roots()[0].ID, "child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, _, release, err := registry.Acquire(t.Context(), info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collect := func() { registry.collectIdle(time.Now().Add(2 * workspaceIdleTimeout)) }
+	collect()
+	release()
+	unregister, ok := svc.activeTurns.Register("turn", func() {})
+	if !ok {
+		t.Fatal("missing registration")
+	}
+	collect()
+	unregister()
+	svc.webTurns.queueLeases = map[string]*queueLease{"pending": {}}
+	collect()
+	svc.webTurns.queueLeases = nil
+	job, _, ok := svc.webTurns.start(t.Context(), "job", "session")
+	if !ok {
+		t.Fatal("missing web job")
+	}
+	collect()
+	if closers[0].closed.Load() != 0 {
+		t.Fatal("retired while in use")
+	}
+	svc.webTurns.expire(job)
+	collect()
+	if closers[0].closed.Load() != 0 {
+		t.Fatal("reclaimed immediately after busy period")
+	}
+	registry.collectIdle(time.Now().Add(3 * workspaceIdleTimeout))
+	if closers[0].closed.Load() != 1 || defaultCloser.closed.Load() != 0 {
+		t.Fatal("idle close")
+	}
+	other, restored, release, err := registry.Acquire(t.Context(), info.ID)
+	if err != nil || other == svc || restored.ID != info.ID || len(closers) != 2 {
+		t.Fatalf("reopen: %v %v", restored, err)
+	}
+	release()
+	if err := registry.Close(); err != nil || closers[0].closed.Load() != 1 || closers[1].closed.Load() != 1 || defaultCloser.closed.Load() != 1 {
+		t.Fatal("close must run once")
+	}
+}
+
+func TestDormantWorkspaceBuildSurvivesFirstCancellation(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	started, finish := make(chan struct{}), make(chan struct{})
+	var builds atomic.Int32
+	r, err := NewWorkspaceRegistry(WorkspaceRegistryOptions{DefaultRoot: root, DefaultService: &Service{}, Factory: func(ctx context.Context, _ string) (*Service, io.Closer, error) {
+		if builds.Add(1) == 2 {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-finish:
+			}
+		}
+		return &Service{}, nil, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	info, err := r.Open(t.Context(), r.Roots()[0].ID, "child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.collectIdle(time.Now().Add(2 * workspaceIdleTimeout))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	acquire := func(ctx context.Context) error {
+		_, _, release, err := r.Acquire(ctx, info.ID)
+		if err == nil {
+			release()
+		}
+		return err
+	}
+	first := make(chan error, 1)
+	go func() { first <- acquire(ctx) }()
+	<-started
+	second := make(chan error, 1)
+	go func() { second <- acquire(t.Context()) }()
+	cancel()
+	if err := <-first; err != context.Canceled {
+		t.Fatal(err)
+	}
+	close(finish)
+	if err := <-second; err != nil || builds.Load() != 2 {
+		t.Fatal(err, builds.Load())
+	}
+}
+
+func TestWorkspaceFailureStatus(t *testing.T) {
+	for err, status := range map[error]int{os.ErrNotExist: 404, context.Canceled: 408, context.DeadlineExceeded: 408, io.ErrUnexpectedEOF: 503} {
+		w := httptest.NewRecorder()
+		writeWorkspaceError(w, fmt.Errorf("open: %w", err))
+		if w.Code != status {
+			t.Fatal(err, w.Code)
+		}
+	}
+}
+
+func TestProviderSelectionWaitsOutsideGlobalLock(t *testing.T) {
+	svc := NewService(ServiceOptions{WorkspaceRoot: t.TempDir()})
+	h := &handler{service: svc, providers: globalconfig.NewStore(t.TempDir())}
+	saved, err := svc.store.Create(session.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := svc.locker.Lock(saved.ID())
+	defer unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"provider_id":"x","model":"m","session_id":%q}`, saved.ID())))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); h.handleProviderSelection(w, req) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.locker.mu.Lock()
+		refs := svc.locker.locks[saved.ID()].refs
+		svc.locker.mu.Unlock()
+		if refs > 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("did not wait for session")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !h.providerMu.TryLock() {
+		t.Fatal("session wait blocked providers")
+	}
+	h.providerMu.Unlock()
+	cancel()
+	select {
+	case <-done:
+		if w.Code != http.StatusRequestTimeout {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation ignored")
 	}
 }

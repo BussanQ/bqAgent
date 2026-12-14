@@ -284,7 +284,13 @@ func (s *pendingSegment) updateTools(tools any) {
 	}
 }
 
+const CandidateRole = "bqagent_candidate"
+const DeliveryKey = "bqagent_delivery"
+
 func (r *Records) Add(row map[string]any, offset int64) {
+	if row["role"] == CandidateRole {
+		return
+	}
 	if id, ok := row[ExternalInputKey].(string); ok && id != "" && row["role"] == "user" {
 		if r.inputs == nil {
 			r.inputs = make(map[string]bool)

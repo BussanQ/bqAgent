@@ -35,7 +35,7 @@ bqagent 的核心仍然很简单：
 
 ## 安装
 
-安装 Go 1.24+、Node.js 24+ 和 npm 11+，然后通过 Makefile 构建 CLI：
+安装 Go 1.26.2+、Node.js 24+ 和 npm 11+，然后通过 Makefile 构建 CLI：
 
 ```bash
 make build
@@ -46,6 +46,16 @@ make build
 运行 `bqagent -v`、`bqagent -V` 或 `bqagent --version` 查看版本，命令输出后立即退出。TUI 首行的 `Harness` 旁和 WebUI 的「设置 → 关于」显示同一版本。项目构建脚本按北京时间的构建日期和 Git 短提交号生成版本，例如 `v20261213-e7038c0`。缺少 Git 信息时，提交号显示为 `unknown`。如果绕过构建脚本直接执行 `go build`，则使用 Go 内嵌的提交日期和提交号，缺少这些信息时显示 `dev`。
 
 仅开发 WebUI 时，可在 `internal/server/webui` 中运行 `npm run dev`；Vite 会把 `/api` 代理到 `http://127.0.0.1:8080`。全新检出后不要直接运行原始 `go build`，应先执行 `make webui-build` 或直接使用上述 Makefile 构建目标。
+
+### 定向单元测试
+
+本地需已有 Go 模块缓存。涉及 `internal/server` 或引用该包的命令，还需先用 `make webui-build` 生成嵌入资源。默认按改动选择具体用例，例如验证会话压缩和回滚。
+
+```sh
+GOPROXY=off GOSUMDB=off go test ./internal/session -run '^TestExplicitCompactionVerifiesBackupAndProtectsNewWrites$' -count=1
+```
+
+`make test` 的范围更广，仅在明确要求全量测试时使用。
 
 ## 外部应用集成
 
@@ -252,7 +262,7 @@ Responses 默认请求最多 3 次内置工具调用和 4096 个输出 token。�
 | `CONTEXT_SUMMARIZATION_ENABLED` | `true` | 启用旧对话摘要。 |
 | `CONTEXT_SUMMARY_TRIGGER_TOKENS` | 跟随压缩触发 | 默认跟随实际压缩触发阈值（170000）；显式设置正数时覆盖。已进入压缩流程后，达到此值才尝试摘要；失败时回退裁剪。 |
 | `CONTEXT_SUMMARY_MODEL` | 主模型 | 可选的低成本摘要模型。 |
-| `SESSION_TRANSCRIPT_MODE` | `compact` | `compact` 仅使用有界的 `messages.jsonl`；`full` 保留 append-only 审计历史和独立工作快照。 |
+| `SESSION_TRANSCRIPT_MODE` | `compact` | 新会话默认模式。`compact` 使用有界工作上下文，`full` 另存追加式审计历史。已登记模式的会话按自身元数据恢复。 |
 | `SESSION_OUTPUT_MAX_BYTES` | `1048576` | 每个 `output.log` 保留的尾部大小；`0` 禁用裁剪。 |
 | `RUN_TRACE_ENABLED` | `false` | 保存 `.agent/runs/<run-id>/` Trace 并启用运行反馈接口。 |
 | `ENABLE_TASK_TOOL` | `false` | 启用 `task_update` / `task_scope` 持久化任务记录、任务提示、会话恢复与 TUI/WebUI 任务进度；关闭时不暴露这些工具、不注入已保存任务、不读写 `task.json`（已有文件原样保留）。 |
@@ -442,7 +452,7 @@ bqagent 会从当前目录向上查找，直到命中以下任一工作区标记
 │     └─ <session-id>/
 │        ├─ meta.json
 │        ├─ messages.jsonl
-│        ├─ working_messages.jsonl  # 仅 full 模式；旧 compact 文件会自动迁移
+│        ├─ working_messages.jsonl  # full 的工作快照，旧双文件会话优先保留
 │        ├─ context_checkpoint.json
 │        └─ output.log
 └─ server/
@@ -522,9 +532,9 @@ system prompt 按以下顺序装配，前面的部分不随会话变化，可被
   - 当 Skill 与任务相关时，模型通过 `read_file` 按需读取完整 `SKILL.md`
   - 显式 `/skill <名称或别名> [参数]` 及消息开头的 Skill ID/alias 都进入同一个主会话循环
 - `~/.agent/sessions/<workspace-key>/<session-id>/messages.jsonl`
-  - compact 模式唯一的消息文件：执行中追加消息，每轮结束后原子替换为有界工作上下文；full 模式保留完整追加历史
+  - compact 在执行中追加消息，结算时原子替换为预算内的工作上下文。full 保留追加式审计历史。
 - `~/.agent/sessions/<workspace-key>/<session-id>/working_messages.jsonl`
-  - 仅 full 模式单独保存有界工作上下文；旧 compact 会话的同名文件在恢复或启动维护时迁移后删除
+  - full 单独保存工作上下文。已明确标为 compact 的旧快照在持锁恢复成功后才清理。
 - `~/.agent/sessions/<workspace-key>/<session-id>/context_checkpoint.json`
   - 保存“摘要 + 最近 tail”的紧凑 checkpoint，用于恢复时重建工作上下文
 - `~/.agent/sessions/<workspace-key>/<session-id>/output.log`
@@ -551,11 +561,30 @@ system prompt 按以下顺序装配，前面的部分不随会话变化，可被
 当前行为说明：
 
 - 未知工具会作为 `Error: Unknown tool '...'` 返回给模型
-- 非法 JSON 工具参数会直接让当前运行失败
-- 文件读写失败也会直接让当前运行失败
+- 非法 JSON 参数、读写失败等通常作为 `tool` 错误消息返回模型，允许修正。重复无效参数、无进展调用或连续失败可能触发循环保护、阶段总结或预算停止。
+- 会话记录写入失败会终止本轮。收到取消后，尚未执行的调用按原顺序补齐取消结果，已开始的调用会收到取消信号。已完成的文件修改不会自动回滚。
+- 只有整批均可并行读取时才使用最多 8 个工作协程，按调用顺序回传结果。Bash 根据命令分类。写操作、任务更新、记忆工具、MCP 和未知扩展默认串行。
 - 相对路径的 `read_file` / `write_file` 会按 workspace root 解析
 - `bash` 也会在 workspace root 下运行
 - `--server` 和交互 TUI 现在共用同一套内置本地工具，包括 shell、文件、网页搜索和 memory 工具
+
+### MCP 客户端示例
+
+将以下示例保存到 `.agent/mcp.json`，替换服务地址，在启动进程中设置 `DOCS_API_KEY` 和 `MCP_ALLOWED_ENV=DOCS_API_KEY`。仅支持 Streamable HTTP，只有请求头的值可展开白名单中的变量。URL 不展开变量。
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "type": "streamable-http",
+      "url": "https://example.org/mcp",
+      "headers": {"Authorization": "Bearer $DOCS_API_KEY"}
+    }
+  }
+}
+```
+
+### 工作区 Skill
 
 Workspace Skill 使用渐进式披露。推荐在 Skill 顶部声明元数据：
 
@@ -610,7 +639,7 @@ WebUI 的聊天、文件树、预览、状态、停止和 Trace 请求会携带 
 
 `GET /api/v1/status` 返回内置 LLM 的有效运行时身份，例如 `{"status":"ok","llm":{"api_type":"openai","model":"gpt-4o-mini"}}`。该接口不会暴露 API Key 或供应商端点 URL；WebUI 会在 bqagent 标题下展示这项信息。
 
-`GET /` 提供一个自包含的单页网页对话界面。页面以原生 TypeScript + Vite 开发，生产构建生成哈希化 JS/CSS；入口、资源和 favicon 全部通过 `go:embed` 打入同一个二进制，运行时没有 Node.js、CDN 或磁盘静态文件依赖。浏览器打开 `http://127.0.0.1:8080` 即可直接对话。界面支持明暗主题，并会安全渲染 Markdown 标题、列表、任务列表、表格、引用、链接、图片与带复制按钮的代码块，适合直接阅读 README 等 `.md` 内容。回复通过 `POST /api/v1/webui/chat` 以 Server-Sent Events 逐字流式返回；发送后按钮会切换为停止按钮，通过与渠道无关的 `POST /api/v1/chat/stop` 接口按 `turn_id` 取消当前模型请求和工具执行。取消注册表位于共享对话服务中，其他通道后续接入时无需依赖 WebUI。`event: progress` 会持续报告迭代轮次和工具活动。WebUI 默认不设置固定阶段轮数、阶段时间或整轮超时，会在同一次请求中持续执行到最终回复。流式模型 HTTP 请求不使用 `http.Client` 总时限，但从请求发出起受 `LLM_STREAM_IDLE_TIMEOUT` watchdog 约束；响应头、SSE 数据和 heartbeat 都会续期。请求生命周期还受浏览器断连、显式停止、主动启用的阶段 deadline 或服务关闭控制。非流式模型请求仍保留默认两分钟客户端超时。重复工具调用和连续失败仍受循环保护，整体循环仍受 `AGENT_MAX_ITERATIONS`（默认 1000）的失控安全阀约束。需要人工分阶段时，可显式配置正值的 `WEBUI_STAGE_MAX_ITERATIONS` 或 `WEBUI_STAGE_TIMEOUT`，恢复持久化阶段总结和“继续”机制。该网页渠道默认开启，可在[环境变量配置](#环境变量配置)中关闭。
+`GET /` 提供一个自包含的单页网页对话界面。页面以原生 TypeScript + Vite 开发，生产构建生成哈希化 JS/CSS；入口、资源和 favicon 全部通过 `go:embed` 打入同一个二进制，运行时没有 Node.js、CDN 或磁盘静态文件依赖。浏览器打开 `http://127.0.0.1:8080` 即可直接对话。界面支持明暗主题，并会安全渲染 Markdown 标题、列表、任务列表、表格、引用、链接、图片与带复制按钮的代码块，适合直接阅读 README 等 `.md` 内容。回复通过 `POST /api/v1/webui/chat` 以 Server-Sent Events 逐字流式返回；发送后按钮会切换为停止按钮，通过与渠道无关的 `POST /api/v1/chat/stop` 接口按 `turn_id` 取消当前模型请求和工具执行。取消注册表位于共享对话服务中，其他通道后续接入时无需依赖 WebUI。`event: progress` 会持续报告迭代轮次和工具活动。WebUI 默认不设置固定阶段轮数、阶段时间或整轮超时，会在同一次请求中持续执行到最终回复。流式模型 HTTP 请求不使用 `http.Client` 总时限，但从请求发出起受 `LLM_STREAM_IDLE_TIMEOUT` watchdog 约束；响应头、SSE 数据和 heartbeat 都会续期。浏览器断连只结束当前 SSE 订阅，服务端任务可能继续运行。重连时先查 `GET /api/v1/webui/turns?turn_id=<id>`，非默认工作区同时传 `workspace_id`，避免重复提交。显式停止、已启用的阶段时限或服务关闭可以中断执行。每轮事件先缓存在内存中，超过 512 KiB 时转存到临时文件。回合完成后默认可回放 10 分钟，进程退出后无法回放。非默认工作区每 5 分钟检查一次，空闲 30 分钟且无请求、回合、队列和回放占用时才回收。非流式模型请求仍保留默认两分钟客户端超时。重复工具调用和连续失败仍受循环保护，整体循环仍受 `AGENT_MAX_ITERATIONS`（默认 1000）的失控安全阀约束。需要人工分阶段时，可显式配置正值的 `WEBUI_STAGE_MAX_ITERATIONS` 或 `WEBUI_STAGE_TIMEOUT`，恢复持久化阶段总结和“继续”机制。该网页渠道默认开启，可在[环境变量配置](#环境变量配置)中关闭。
 
 “新会话”菜单支持普通会话和群聊。外部 Agent 在服务启动后异步检测，Broker 立即可用；外部路由、子 Agent 和群聊成员查询会在需要时等待探测结果。群聊使用独立的 `conversation_type=group` session，初始成员名单为 bqagent 加当前检测可用的外部 Agent；`POST /api/v1/webui/group/participants` 和成员栏的“添加成员”按钮可以追加成员，`DELETE` 同一路径或成员标签悬停显示的删除按钮可以移除外部成员。成员变更持久化，但移除不会清除历史发言或外部 session；调度员 bqagent 不可移除。无 `@` 或只 `@bqagent` 时，调度员可以按需通过 `consult_group_agent` 邀请群内外部成员，每次调用由一位成员独立回复。显式 `@成员` 按出现顺序执行，只有同时 `@bqagent` 时调度员才会跟进这些指定成员并汇总。所有成员使用同一 workspace，前序成员结论会加入后续成员的受预算约束共享上下文，并通过 `participant_start`、`participant_message`、`participant_error` SSE 事件单独展示。每个外部成员在同一群聊下保留独立外部 session。群聊仅允许 Run，TUI 暂不提供群聊入口。
 
@@ -630,7 +659,17 @@ WebUI 输入区的 “+” 按钮支持上传浏览器本地文件，或引用�
 
 默认情况下循环表现为"自动压缩续跑"：当对话接近输入 token 预算时，会把更早的对话摘要（压缩）后**继续**在压缩上下文上推进，而不是在固定轮数处停下。因此轮数上限只是失控保险（默认很高，为 `1000`）。所有上下文预算和摘要模型覆盖均集中在[环境变量配置](#环境变量配置)章节。
 
-Session 用于保存会话 ID、渠道用户映射、消息、任务状态和可恢复的上下文 checkpoint。默认 compact 模式只保存一个 `messages.jsonl`：执行中逐条追加消息，每轮结束后原子替换为受预算控制的工作上下文。旧会话若同时存在 `working_messages.jsonl`，恢复或启动维护时会按更新时间和可读性选择可恢复内容，成功保存到 `messages.jsonl` 后删除旧快照，保留中断任务中新追加的消息；启动维护跳过运行中的会话，迁移写入失败不会删除旧快照。可选的 full 模式仍保留完整追加历史和独立工作快照。Session 日志上限和存储模式集中在[环境变量配置](#环境变量配置)章节。微信 iLink 只发送最终回复，不发送中间 progress，以免同一个 `context_token` 被提前消耗。
+命令行默认将会话保存在 `~/.agent/sessions/<workspace-key>/<session-id>/`。`meta.json` 记录 `storage_version` 和 `transcript_mode`。修改环境变量不会转换已登记的会话。无模式标记的旧会话有独立快照时按 full 保护，只有单文件时采用配置默认值。启动服务不会扫描改写历史。
+
+- **审计与工作上下文**。full 在 `messages.jsonl` 追加原始记录，将模型下一次使用的工作上下文单独保存在 `working_messages.jsonl`。compact 只使用前一个文件，执行中追加，结算时用有界上下文原子替换。需要完整审计时应在新建会话前选 full。
+- **恢复与历史展示**。恢复时优先使用最新可用的工作快照或追加记录。已标记 compact 的旧双文件会话在写锁内按需迁移，较新的主记录损坏时停止迁移，保留文件供检查。阶段 checkpoint 只有在提示词、来源记录版本等校验通过时才参与恢复。客户端历史由消息投影生成，隐藏审计草稿。带字节预算的历史读取会复用分段索引，无法安全截取时回退到完整投影。
+- **并发与取消**。服务内同会话写请求可排队并响应停止。CLI、ACP 和服务写入前先取得上下文共享锁，再取得会话独占写锁并重读状态。其他实例占用时会返回忙碌，等待中的请求取消后不会再执行命令。
+
+在对应工作区、会话空闲时，可单独运行 `bqagent --compact-session <id>`。操作要求当前上下文有非空且不早于原始记录的 full 快照。两个 JSONL 文件先按内容摘要备份到当前上下文的 `full-backup/`，校验后发布 `manifest.json`，再用快照替换主记录。备份含完整对话，需保护访问权限并预留磁盘空间。转换前建议另存整个会话目录。
+
+`bqagent --restore-full-session <id>` 会核对会话、上下文及 SHA-256 摘要，可恢复转换中断时的文件。恢复只接受备份前或转换后的内容，检测到后续改写即拒绝覆盖。转换和恢复都保留备份，无法补回原先已被 compact 丢弃的历史。
+
+微信 iLink 只发送最终回复，避免中间进度提前消耗 `context_token`。
 
 流式回复遇到取消、超时或上游失败时，已收到的正文会带“未完成的回复”标记保存到会话，resume 后可用于接续；本轮仍保留中断或失败状态，未完成的工具调用不会作为已执行操作保存。这不覆盖进程被强制杀死或断电的情况。
 
@@ -641,9 +680,19 @@ Session 用于保存会话 ID、渠道用户映射、消息、任务状态和可
 - MCP 仅做客户端、且只支持 Streamable HTTP 传输（不支持 stdio/SSE，也不做 MCP server 端）
 - 不做向量记忆
 
+## 任务与交付复核
+
+启用 `ENABLE_TASK_TOOL=true` 后，内置 Run 模式和单次 CLI 可用 `task_update` 保存目标、验收项、剩余工作和验证证据。恢复时会话注入当前任务快照。`task_scope` 可将独立问题限定在本轮，保留原任务。Ask 使用只读工具，不续做编程任务。进度记录与本轮结果分开保存，记录失败本身不会将任务判为受阻。`blocked` 和 `awaiting_input` 表示实际阻碍或待用户输入，错误、中断和预算限制优先。详见 [TUI](TUI.md)。
+
+运行时可在发布前检查明确要求的交付文件，并对候选答案发起模型复核。Ask 不要求生成文件。文件检查覆盖常规非空文件，并对 JSON、XML、MusicXML、CSV 做格式检查。格式检查上限为 32 MiB，超限或复核不可用时会提示未完成核验。相同文件错误且内容无变化、连续复核失败各有重试上限，默认 3 次，耗尽时返回 `budget_limited`。被否决的候选不会成为历史答案，full 可在 `bqagent_candidate` 审计记录中保留草稿。内部复核意见仅用于本轮修正，不写入会话或 Trace。
+
 ## RunTrace、评估与反馈
 
 RunTrace 默认关闭，可在[环境变量配置](#环境变量配置)中开启。开启后，每次任务会在 `.agent/runs/<run-id>/` 保存结构化追踪，包括模型和上下文版本、token、工具摘要、耗时、错误分类、artifact 和 verifier。关闭时，响应不返回 `run_id`，运行追踪与反馈接口不可用。
+
+`usage` 汇总主请求、复核、上下文摘要和阶段总结的模型用量。`usage_by_purpose` 用 `main`、`review`、`summary`、`checkpoint` 分列调用次数、token、重试、耗时和估算次数。UI 生成速度仅反映对外答复，估算值不等同于供应商账单。CLI 和服务将同一回合结果写入会话及 Trace。为兼容脚本，CLI 在没有运行错误时仍可退出 0，自动化验收应另查回合结果或会话状态。
+
+评估报告的 `source` 标注证据来源，`evidence.turns` 保留各轮模型用量，包括恢复场景的准备回合。当前 28 项中，12 项 `text_fixture` 只校验预置文本，16 项 `offline_agent` 使用脚本模型驱动本地 Agent。结构化校验要求真实工具事件、工作文件、Git 差异、恢复状态、记忆、技能或渠道记录，缺少证据即失败。恢复场景会预置缩短的上下文或阶段 checkpoint，再重新打开会话。HTTP 使用进程内处理器，QQ 和微信使用本地投递与状态存储。文件差异场景需本机 Git。`live` 使用同一套校验接口并调用配置的模型，可能产生费用。参数错误和未知工具场景在首轮注入故障，后续由模型恢复。实时评估按顺序检查指定的工具调用，允许额外的检查步骤。离线回放要求调用序列完全一致。
 
 ```bash
 go run ./cmd/eval --suite smoke --mode replay
@@ -656,7 +705,7 @@ go run ./cmd/eval --suite all --mode live --repeats 3
 
 ## 子 Agent
 
-`/agent` 会在独立 Git worktree 中异步运行 Claude、Codex、Cursor 或 OpenCode；结果以回复、日志和 `diff.patch` 返回，不会自动修改主工作区。
+`/agent` 在独立 Git worktree 中异步运行 Claude、Codex、Cursor、OpenCode 或 Pi。结果和 `diff.patch` 位于 `.agent/subagents/<id>/`，应用需显式执行 `/agent apply <id>`。
 
 ```text
 /agent spawn codex -- 修复指定测试并说明原因
@@ -669,11 +718,15 @@ go run ./cmd/eval --suite all --mode live --repeats 3
 /agent cleanup <id>
 ```
 
-主工作区默认必须干净；只有显式传入 `--include-dirty` 才会把当前 tracked diff 和安全的未跟踪文件复制到子 worktree。
+主工作区默认需干净。`--include-dirty` 会先复制已有改动及允许的未跟踪文件，再记录初始树 `base_tree`。临时索引只计算子任务新增的差异，含二进制改动及允许的新文件。复制时会跳过工作区运行目录及明确的敏感文件。子任务新增 `.env` 等受限文件时，补丁生成会报错并保留工作树。`token_budget.go` 等普通源码可正常交付。应用前仍需人工检查敏感信息。
+
+`execution_succeeded` 表示执行已成功。`patch_status` 可为 `ready`、`empty`、`failed` 或 `applied`，`changed_files` 列出变更。无文件变化的分析任务可成功。补丁生成失败会保留结果和 worktree，使用不带追加指令的 `/agent resume <id>` 可只重试交付。应用前校验补丁摘要和目标基线。清理会拒绝未能生成补丁、补丁损坏或存在未交付改动的工作树。
 
 ## 结构化 Memory
 
 Memory 的事实源为 `.agent/memory/entries.jsonl`，支持 revision、来源 run、置信度、supersedes、敏感确认和中文 n-gram 检索。旧的 `MEMORY.md` 与最近两天 daily memory 会幂等迁移并保留原文件。
+
+检索复用内存中的最新版本和倒排索引，访问时间单独合并写入 `usage.json`，每条记录每小时至多持久化一次。检索不增加内容版本。待确认的替代提案保留旧记录的有效性，确认时在同一写锁内校验目标版本并原子发布变更。若目标已更新，需重新核对并提出替代。
 
 ```text
 /memory list

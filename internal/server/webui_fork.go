@@ -172,11 +172,12 @@ func (ch *WebUIChannel) handleFork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, chatResponse{Error: "无效的聊天分支请求"})
 		return
 	}
-	svc, _, err := ch.resolveService(req.Workspace)
+	svc, _, releaseWorkspace, err := ch.resolveService(r.Context(), req.Workspace)
 	if err != nil {
-		writeError(w, 404, chatResponse{Error: "工作区不存在"})
+		writeWorkspaceError(w, err)
 		return
 	}
+	defer releaseWorkspace()
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	id, status, err := forkConversation(ctx, svc, req, svc.externalBroker.ForkConversation)

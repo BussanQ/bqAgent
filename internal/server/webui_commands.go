@@ -24,11 +24,12 @@ func (handler *handler) handleWebUICommands(writer http.ResponseWriter, request 
 		writeError(writer, http.StatusBadRequest, chatResponse{Error: err.Error()})
 		return
 	}
-	service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 	query := request.URL.Query()
 	if name := extagent.AgentName(query.Get("agent")); name != "" {
 		if conversationType == ConversationTypeGroup || !slices.Contains(extagent.SupportedAgents(), name) {

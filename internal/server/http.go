@@ -118,11 +118,12 @@ func (handler *handler) handleACPPermissionResponse(writer http.ResponseWriter, 
 		writeError(writer, http.StatusBadRequest, chatResponse{Error: "request_id and option_id are required"})
 		return
 	}
-	service, err := handler.serviceForWorkspace(payload.WorkspaceID)
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), payload.WorkspaceID)
 	if err != nil {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 	if err := service.externalBroker.RespondPromptWithAnswers(payload.RequestID, payload.OptionID, payload.Value, payload.Answers); err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, extagent.ErrPermissionNotFound) {
@@ -134,15 +135,26 @@ func (handler *handler) handleACPPermissionResponse(writer http.ResponseWriter, 
 	writeJSON(writer, http.StatusOK, map[string]bool{"accepted": true})
 }
 
-func (handler *handler) serviceForWorkspace(workspaceID string) (*Service, error) {
+func (handler *handler) serviceForWorkspace(ctx context.Context, workspaceID string) (*Service, func(), error) {
 	if handler == nil || handler.service == nil {
-		return nil, fmt.Errorf("service is unavailable")
+		return nil, nil, fmt.Errorf("service is unavailable")
 	}
 	if handler.workspaces == nil || strings.TrimSpace(workspaceID) == "" {
-		return handler.service, nil
+		return handler.service, func() {}, nil
 	}
-	service, _, err := handler.workspaces.Resolve(workspaceID)
-	return service, err
+	service, _, release, err := handler.workspaces.Acquire(ctx, workspaceID)
+	return service, release, err
+}
+
+func writeWorkspaceError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusRequestTimeout, chatResponse{Error: err.Error()})
+	case errors.Is(err, os.ErrNotExist):
+		writeError(w, http.StatusNotFound, chatResponse{Error: "workspace not found"})
+	default:
+		writeError(w, http.StatusServiceUnavailable, chatResponse{Error: "workspace unavailable"})
+	}
 }
 
 type responseRecorder struct {
@@ -192,15 +204,12 @@ func (handler *handler) handleStatus(writer http.ResponseWriter, request *http.R
 		writeError(writer, http.StatusMethodNotAllowed, chatResponse{Error: "method not allowed"})
 		return
 	}
-	service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
 	if err != nil {
-		status := http.StatusServiceUnavailable
-		if errors.Is(err, os.ErrNotExist) {
-			status = http.StatusNotFound
-		}
-		writeError(writer, status, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 	sessionID := request.URL.Query().Get("session_id")
 	writeJSON(writer, http.StatusOK, statusResponse{Status: "ok", Version: version.String(), LLM: service.RuntimeLLMInfoForSession(sessionID)})
 }
@@ -254,15 +263,12 @@ func (handler *handler) handleStopTurn(writer http.ResponseWriter, request *http
 		writeError(writer, http.StatusBadRequest, chatResponse{Error: "valid turn_id is required"})
 		return
 	}
-	service, err := handler.serviceForWorkspace(values["workspace_id"])
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), values["workspace_id"])
 	if err != nil {
-		status := http.StatusServiceUnavailable
-		if errors.Is(err, os.ErrNotExist) {
-			status = http.StatusNotFound
-		}
-		writeError(writer, status, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 	writeJSON(writer, http.StatusOK, map[string]bool{"stopped": service.StopTurn(turnID)})
 }
 
@@ -323,15 +329,12 @@ func (handler *handler) handleTurnInput(writer http.ResponseWriter, request *htt
 		reject("text is required")
 		return
 	}
-	service, err := handler.serviceForWorkspace(body.WorkspaceID)
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), body.WorkspaceID)
 	if err != nil {
-		status := http.StatusServiceUnavailable
-		if errors.Is(err, os.ErrNotExist) {
-			status = http.StatusNotFound
-		}
-		writeError(writer, status, chatResponse{Error: err.Error()})
+		writeWorkspaceError(writer, err)
 		return
 	}
+	defer releaseWorkspace()
 	input, err := service.AddTurnInput(turnID, kind, body.Text)
 	switch {
 	case err == nil:
@@ -346,12 +349,15 @@ func (handler *handler) handleTurnInput(writer http.ResponseWriter, request *htt
 }
 
 func (handler *handler) handleRun(writer http.ResponseWriter, request *http.Request) {
-	service, err := handler.serviceForWorkspace(request.URL.Query().Get("workspace_id"))
-	if errors.Is(err, os.ErrNotExist) {
-		writeError(writer, http.StatusNotFound, chatResponse{Error: err.Error()})
+	service, releaseWorkspace, err := handler.serviceForWorkspace(request.Context(), request.URL.Query().Get("workspace_id"))
+	if releaseWorkspace != nil {
+		defer releaseWorkspace()
+	}
+	if err != nil {
+		writeWorkspaceError(writer, err)
 		return
 	}
-	if err != nil || service.traceStore == nil {
+	if service.traceStore == nil {
 		writeError(writer, http.StatusServiceUnavailable, chatResponse{Error: "trace store unavailable"})
 		return
 	}

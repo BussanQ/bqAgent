@@ -26,7 +26,10 @@ type runState struct {
 	seq            uint64
 	items          int
 	finalItem      string
+	rejectedItem   string
 	reviewFailures int
+	fileFailures   int
+	fileFailureKey string
 	outcome        turn.Outcome
 	scopeLocked    bool
 
@@ -63,6 +66,7 @@ func (s *runState) acceptUserInput(text string) {
 	s.delivery.hasTask = s.delivery.hasTask || s.taskUpdated
 	s.latestUser = text
 	s.reviewFailures = 0
+	s.fileFailures = 0
 	s.taskUpdated = false
 	s.declaration = nil
 	s.mu.Unlock()

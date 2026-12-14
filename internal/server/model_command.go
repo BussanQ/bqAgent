@@ -100,10 +100,11 @@ func (service *Service) setSessionModel(sessionID, model string) error {
 	}
 	unlock := service.locker.Lock(canonicalID)
 	defer unlock()
-	savedSession, err := service.store.Open(canonicalID)
+	savedSession, release, err := service.store.OpenForWrite(canonicalID)
 	if err != nil {
 		return err
 	}
+	defer release()
 	modelID, ok := service.resolveConfiguredModel(model)
 	if !ok {
 		return fmt.Errorf("unknown model %q", model)

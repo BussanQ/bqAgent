@@ -15,7 +15,11 @@ import (
 	apptrace "bqagent/internal/trace"
 )
 
+type modelPurposeKey struct{}
+
 type instrumentedClient struct {
+	trace          *apptrace.Recorder
+	stableHash     string
 	inner          ChatCompletionClient
 	logWriter      io.Writer
 	progressWriter io.Writer
@@ -59,7 +63,8 @@ func (c *instrumentedClient) CreateChatCompletion(ctx context.Context, model str
 	reporter := startModelProgressReporter(ctx, c.progressWriter, false)
 	defer func() {
 		reporter.stop()
-		c.logModelRequest("chat", model, false, startedAt, message, err)
+		c.recordModel(ctx, model, startedAt, messages, definitions, ChatCompletionOptions{}, message, err)
+		c.logModelRequest(ctx, "chat", model, false, startedAt, message, err)
 	}()
 
 	message, err = c.inner.CreateChatCompletion(ctx, model, messages, definitions)
@@ -79,7 +84,8 @@ func (c *instrumentedClient) CreateChatCompletionWithOptions(ctx context.Context
 	reporter := startModelProgressReporter(ctx, c.progressWriter, false)
 	defer func() {
 		reporter.stop()
-		c.logModelRequest("chat", model, false, startedAt, message, err)
+		c.recordModel(ctx, model, startedAt, messages, definitions, options, message, err)
+		c.logModelRequest(ctx, "chat", model, false, startedAt, message, err)
 	}()
 
 	if client, ok := c.inner.(chatCompletionOptionsClient); ok {
@@ -104,7 +110,8 @@ func (c *instrumentedClient) CreateChatCompletionStreamWithOptions(ctx context.C
 	reporter := startModelProgressReporter(ctx, progressWriter, true)
 	defer func() {
 		reporter.stop()
-		c.logModelRequest("chat", model, true, startedAt, message, err)
+		c.recordModel(ctx, model, startedAt, messages, definitions, options, message, err)
+		c.logModelRequest(ctx, "chat", model, true, startedAt, message, err)
 	}()
 	if reporter != nil {
 		reporter.mu.Lock()
@@ -133,7 +140,7 @@ func (c *instrumentedClient) CreateChatCompletionStreamWithOptions(ctx context.C
 	return message, err
 }
 
-func (c *instrumentedClient) logModelRequest(requestType, model string, stream bool, startedAt time.Time, message AssistantMessage, err error) {
+func (c *instrumentedClient) logModelRequest(ctx context.Context, requestType, model string, stream bool, startedAt time.Time, message AssistantMessage, err error) {
 	if c.logWriter == nil {
 		return
 	}
@@ -164,7 +171,9 @@ func (c *instrumentedClient) logModelRequest(requestType, model string, stream b
 		if errors.As(err, &providerErr) {
 			extra += fmt.Sprintf(" error_category=%s", providerErr.Category)
 		}
-		extra += fmt.Sprintf(" error=%q", sanitizeLogValue(err.Error()))
+		if ctx.Value(modelPurposeKey{}) != "review" {
+			extra += fmt.Sprintf(" error=%q", sanitizeLogValue(err.Error()))
+		}
 	}
 
 	fmt.Fprintf(c.logWriter, "[Model] request=%s model=%s stream=%t duration=%s status=%s%s\n", requestType, model, stream, formatDuration(time.Since(startedAt)), status, extra)
@@ -434,4 +443,50 @@ func sanitizeLogValue(value string) string {
 	value = strings.ReplaceAll(value, "\n", " ")
 	value = strings.ReplaceAll(value, "\r", " ")
 	return strings.TrimSpace(value)
+}
+
+func (c *instrumentedClient) recordModel(ctx context.Context, model string, modelStartedAt time.Time, requestMessages []map[string]any, definitions []tools.Definition, completionOptions ChatCompletionOptions, message AssistantMessage, requestErr error) {
+	purpose, _ := ctx.Value(modelPurposeKey{}).(string)
+	if purpose == "" {
+		purpose = "main"
+	}
+	if c.trace != nil {
+		usage := message.Usage
+		if usage.TotalTokens == 0 {
+			if !usage.PromptTokensAvailable && usage.PromptTokens == 0 {
+				usage.PromptTokens = estimateMessagesTokens(requestMessages)
+				usage.Estimated = true
+			}
+			if !usage.CompletionTokensAvailable && usage.CompletionTokens == 0 {
+				usage.CompletionTokens = maxInt(1, len(message.DisplayContent())/4)
+				usage.Estimated = true
+			}
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		}
+		requestMetadata := message.Request
+		if requestErr != nil {
+			requestMetadata = ProviderRequestMetadataFromError(requestErr)
+		}
+		cacheMode := requestMetadata.CacheMode
+		if cacheMode == "" {
+			cacheMode = completionOptions.PromptCache.Mode
+		}
+		traceRecoveries := make([]apptrace.ModelRecovery, 0, len(requestMetadata.Recoveries))
+		for _, recovery := range requestMetadata.Recoveries {
+			traceRecoveries = append(traceRecoveries, apptrace.ModelRecovery{
+				Kind: recovery.Kind, Attempt: recovery.Attempt, Category: string(recovery.Category),
+				StatusCode: recovery.StatusCode, DelayMS: recovery.Delay.Milliseconds(),
+			})
+		}
+		c.trace.ModelCallWithMetadata(apptrace.HashJSON(requestMessages), apptrace.TokenUsage{
+			PromptTokens: usage.PromptTokens, CompletionTokens: usage.CompletionTokens,
+			CachedPromptTokens: usage.CachedPromptTokens, CacheWritePromptTokens: usage.CacheWritePromptTokens,
+			TotalTokens: usage.TotalTokens, Estimated: usage.Estimated,
+		}, time.Since(modelStartedAt), requestErr, apptrace.ModelCallMetadata{
+			Purpose: purpose, Model: model, RetryCount: requestMetadata.RetryCount, ReasoningDowngraded: requestMetadata.ReasoningDowngraded,
+			ReasoningDowngradeSource: requestMetadata.ReasoningDowngradeSource, Recoveries: traceRecoveries,
+			StablePromptHash: c.stableHash, ToolSetHash: apptrace.HashJSON(definitions),
+			CacheMode: cacheMode, CacheDowngradeReason: requestMetadata.CacheDowngradeReason,
+		})
+	}
 }

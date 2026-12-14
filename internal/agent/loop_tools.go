@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -52,11 +54,6 @@ func (a *Agent) appendTruncatedToolRecovery(messages []map[string]any, toolCalls
 		}
 	}
 	if attempt > maxTruncatedToolRecoveries {
-		finalMessage := map[string]any{"role": "assistant", "content": truncatedToolRecoveryStoppedMessage}
-		updated = append(updated, finalMessage)
-		if err := a.recordMessages(finalMessage); err != nil {
-			return updated, err
-		}
 		return updated, nil
 	}
 	recoveryMessage := map[string]any{
@@ -125,22 +122,63 @@ func (a *Agent) hasSpecialToolCalls(toolCalls []ToolCall) bool {
 	for _, toolCall := range toolCalls {
 		// A possibly side-effecting shell command must not overlap other calls
 		// in its batch, including after it yields to the model.
-		if toolCall.Function.Name == "bash" && len(toolCalls) > 1 {
+		if toolCall.Function.Name == "bash" {
+			if len(toolCalls) == 1 {
+				return false
+			}
 			var arguments struct {
 				Command string `json:"command"`
 			}
 			if json.Unmarshal([]byte(toolCall.Function.Arguments), &arguments) != nil || classifyBash(arguments.Command) == bashMutating {
 				return true
 			}
+			continue
 		}
-		switch toolCall.Function.Name {
-		case "bash_wait", "bash_kill", "write_file", "edit_file", "task_update", "task_scope":
-			return true
-		case "consult_group_agent":
+		if !tools.AccessFor(toolCall.Function.Name).ReadOnly {
 			return true
 		}
 	}
 	return false
+}
+
+type toolResult struct {
+	content string
+	images  []tools.ToolImage
+}
+
+// Bounded workers claim calls in order. Only the owner of an index writes
+// its result. Cancellation leaves unscheduled calls paired in the transcript.
+func (a *Agent) runReadBatch(ctx context.Context, calls []ToolCall) []toolResult {
+	results := make([]toolResult, len(calls))
+	var wg sync.WaitGroup
+	var next atomic.Int64
+	for range min(len(calls), maxParallelTools) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(calls) {
+					return
+				}
+				_, results[i].content, results[i].images = a.runRegularToolCallWithImages(ctx, calls[i])
+			}
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		for i := int(next.Load()); i < len(calls); i++ {
+			results[i].content = formatToolError(err, "")
+			a.emitToolResult(calls[i], results[i].content, 0, true)
+		}
+	}
+	return results
+}
+
+func (a *Agent) invalidToolArguments(call ToolCall, result string, duration time.Duration) (string, string) {
+	if a.trace != nil {
+		a.trace.ToolCall(call.Function.Name, nil, result, duration, fmt.Errorf("%s", result), apptrace.ToolExecution{CallStatus: "error"})
+	}
+	a.emitToolResult(call, result, duration, true)
+	return call.ID, result
 }
 
 // runRegularToolCall parses, dispatches, and times one non-special tool call,
@@ -283,18 +321,14 @@ func (a *Agent) runRegularToolCallInner(ctx context.Context, toolCall ToolCall) 
 	parsedArguments, err := parseArguments(toolCall.Function.Arguments)
 	if err != nil {
 		result := fmt.Sprintf("Error: Invalid JSON arguments for tool %q: %v", toolCall.Function.Name, err)
-		a.emitToolEvent(ToolEvent{Kind: "tool_start", ID: toolCall.ID, Name: toolCall.Function.Name, Status: "running"})
-		a.emitToolResult(toolCall, result, time.Since(toolStartedAt), true)
-		return toolCall.ID, result
+		return a.invalidToolArguments(toolCall, result, time.Since(toolStartedAt))
 	}
 	a.logf("[Tool] %s(%v)\n", toolCall.Function.Name, parsedArguments)
 
 	arguments, ok := parsedArguments.(map[string]any)
 	if !ok {
 		result := fmt.Sprintf("Error: Tool arguments for %q must decode to a JSON object", toolCall.Function.Name)
-		a.emitToolEvent(ToolEvent{Kind: "tool_start", ID: toolCall.ID, Name: toolCall.Function.Name, Status: "running"})
-		a.emitToolResult(toolCall, result, time.Since(toolStartedAt), true)
-		return toolCall.ID, result
+		return a.invalidToolArguments(toolCall, result, time.Since(toolStartedAt))
 	}
 	a.emitToolEvent(ToolEvent{
 		Kind: "tool_start", ID: toolCall.ID, Name: toolCall.Function.Name,
