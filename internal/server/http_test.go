@@ -937,8 +937,12 @@ func TestServiceHandleTurnReturnsUpstreamError(t *testing.T) {
 	if !strings.Contains(err.Error(), "upstream unavailable") {
 		t.Fatalf("error = %q, want upstream unavailable", err.Error())
 	}
-	if response.SessionID != "" {
-		t.Fatalf("session id = %q, want empty on failure response", response.SessionID)
+	if response.SessionID == "" || response.Outcome.Status != turn.Failed || response.Reply != "" {
+		t.Fatalf("failed response must identify its resumable session without a final answer: %+v", response)
+	}
+	saved, openErr := service.store.Open(response.SessionID)
+	if openErr != nil || saved.Meta().Status != session.StatusFailed {
+		t.Fatalf("failed session missing: %v", openErr)
 	}
 }
 
@@ -1552,12 +1556,20 @@ func TestFinishConversationTurnBoundsOnlyWhenRequested(t *testing.T) {
 			{"role": "user", "content": "task"}, {"role": "assistant", "content": huge}, {"role": "user", "content": "latest"},
 		}}
 	}
+	persist := func(c *appruntime.Conversation, managed bool) error {
+		f := TurnFinalizer{service: service, session: &turnSession{Conversation: c}}
+		result := agent.TurnResult{Messages: c.Messages, Outcome: turn.Outcome{Status: turn.Completed}}
+		if managed {
+			f.managed = &result
+		}
+		return f.persist(&result, nil)
+	}
 	managed := build()
-	if err := service.finishConversationTurn(managed, turn.Outcome{Status: turn.Completed}, false); err != nil || managed.Messages[1]["content"] != huge {
+	if err := persist(managed, true); err != nil || managed.Messages[1]["content"] != huge {
 		t.Fatalf("built-in history must be kept as-is, err=%v", err)
 	}
 	external := build()
-	if err := service.finishConversationTurn(external, turn.Outcome{Status: turn.Completed}, true); err != nil || len(external.Messages) == 0 || (len(external.Messages) > 1 && external.Messages[1]["content"] == huge) {
+	if err := persist(external, false); err != nil || len(external.Messages) == 0 || (len(external.Messages) > 1 && external.Messages[1]["content"] == huge) {
 		t.Fatalf("external/shortcut history must still be bounded, err=%v", err)
 	}
 }

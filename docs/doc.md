@@ -598,6 +598,18 @@ aliases:
 
 发现阶段的 system prompt 不包含 Skill 正文或 alias。模型会先对索引中的 `.agent/skills/<name>/SKILL.md` 路径调用 `read_file`；读取时工作区 Skill 优先、全局 Skill 兜底，再在当前主会话中遵循完整指令。`/skill <名称或别名> [参数]` 只是显式选择 Skill 的快捷入口，不会创建独立 Skill Runner。`install_skill` 默认安装到全局目录，传入 `target=workspace` 可安装到当前工作区。
 
+## 一轮请求如何执行
+
+[项目架构图](./bqAgent_项目架构总览.html)展示了单次 CLI、后台任务、TUI、WebUI、HTTP、ACP 和消息渠道共用的调用链。各入口保留自己的流式展示、超时、阶段预算和投递策略。评测也通过同一个服务提交请求，并单独注入评测工具和模型。
+
+| 阶段 | 主要代码 | 关键行为 |
+| --- | --- | --- |
+| 执行前 | [ConversationService](../internal/server/conversation_service.go) · [SessionManager](../internal/server/session_manager.go) | 固定本轮模型配置，注册可取消的请求，等待进程内队列并取得跨进程写锁。根据锁内重读的会话恢复模型、模式、提示词和历史，Ask 同时过滤工具定义和执行函数。 |
+| 执行中 | [TurnExecutor](../internal/server/turn_executor.go) · [AgentLoop](../internal/agent/loop.go) · [ExternalAgentBroker](../internal/extagent/broker_turn.go) | 按命令、内置模型、外部 Agent 或群聊分派。内置循环由 ContextManager 计算请求预算，Provider 统一模型调用并按用途计量，ToolExecutor 按原顺序回填工具结果。DeliveryReview 校验交付，必要时在预算内继续执行。 |
+| 执行后 | [TurnFinalizer](../internal/server/turn_finalizer.go) · [会话写入](../internal/runtime/session_commit.go) | 复用内置循环管理的工作上下文，对快捷回复和外部历史单独限制长度。保存回合状态，结束已启用的 Trace，再发布内置最终答复事件，最后释放写锁。 |
+
+会话任务可以跨多个回合。`completed` 表示本轮结束，任务进度由 `task_update` 独立记录。外部 Agent 保留自己的活动时间线，群聊成员直答保留成员消息，渠道重发复用已保存的回复。`/stop` 在队列外取消正在运行的进程组。启用 Trace 时，`/ask`、`/run`、`/model`、`/fast` 和 `/feedback` 各自记录执行结果，同时保留上一条可评价的运行 ID。
+
 ## 会话与后台模式
 
 无任务启动（含无任务 `--resume`）在 stdin/stdout 均为 TTY 且 `TERM` 不是 `dumb` 时进入始终流式的内联 TUI：已完成消息进入原生 scrollback，底部保留输入框、候选面板、排队区和状态栏，不切换备用屏幕。超过 5 次的工具调用会合并为可点击的详情组，仅在该工具组可交互时临时开启鼠标追踪。不满足终端条件时不再回退逐行模式。对话会自动持久化到全局 `~/.agent/sessions/`；恢复会校验工作区边界并按 200 KiB 显示预算回放最近用户/助手文本。快捷键、命令面板、粘贴 Chip、队列、历史文件和 `NO_COLOR` 说明见[内联 TUI 指南](./TUI.md)。

@@ -53,14 +53,7 @@ func (service *Service) handleFastCommand(message string, saved *session.Session
 		}
 	}
 
-	previous := saved.Meta().FastMode
 	if err := saved.SetFastMode(enabled); err != nil {
-		return "", true, err
-	}
-	if err := saved.RecordMessages(map[string]any{"role": "user", "content": message}, map[string]any{"role": "assistant", "content": reply}); err != nil {
-		if rollbackErr := saved.SetFastMode(previous); rollbackErr != nil {
-			return "", true, fmt.Errorf("record fast command: %w; rollback: %v", err, rollbackErr)
-		}
 		return "", true, err
 	}
 	return reply, true, nil

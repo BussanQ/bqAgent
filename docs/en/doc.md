@@ -539,6 +539,18 @@ aliases:
 
 The discovery prompt does not include the skill body or aliases. The model first calls `read_file` for the listed `.agent/skills/<name>/SKILL.md` path; workspace skills are read first with global skills as fallback. It then follows the complete instructions in the same conversation. `/skill <name-or-alias> [args]` is an explicit selection shortcut, not a separate skill runner. `install_skill` installs globally by default; pass `target=workspace` to install into the current workspace.
 
+## How a turn runs
+
+The CLI, background worker, TUI, WebUI, HTTP API, ACP, and messaging channels share one [turn pipeline](../bqAgent_项目架构总览.html). Each transport controls presentation, timeouts, stage limits, and delivery retries. The evaluation harness supplies its own model and tool set to the same service.
+
+| Stage | Main components | Responsibilities |
+| --- | --- | --- |
+| Before execution | [ConversationService](../../internal/server/conversation_service.go) and [SessionManager](../../internal/server/session_manager.go) | Pin model configuration, register cancellation, wait for the local queue, and take a cross-process writer lock. Reload the session before resolving the model, permissions, prompt, and history. Ask filters both tool definitions and callable functions. |
+| Execution | [TurnExecutor](../../internal/server/turn_executor.go), [AgentLoop](../../internal/agent/loop.go), and [ExternalAgentBroker](../../internal/extagent/broker_turn.go) | Route commands, built-in work, external agents, and groups. ContextManager budgets the request. Provider accounts for model calls by purpose. ToolExecutor returns results in request order. DeliveryReview can request more work within the remaining budget. |
+| Finalization | [TurnFinalizer](../../internal/server/turn_finalizer.go) and [session persistence](../../internal/runtime/session_commit.go) | Preserve the loop’s managed history and separately bound shortcut and external history. Persist the turn outcome, finish any active trace, publish the built-in final answer event, and release the writer lock. |
+
+A task can span multiple turns. `completed` applies to the turn. `task_update` tracks task progress independently. External agents keep their native timelines and group replies retain their speakers. Channels can retry delivery using a saved reply. `/stop` bypasses the queue to cancel the running process group. When tracing is enabled, `/ask`, `/run`, `/model`, `/fast`, and `/feedback` receive their own traces and preserve the previous feedback target.
+
 ## Sessions and background mode
 
 Startup without a task (including `--resume` without a task) enters an always-streaming inline TUI on a TTY (stdin and stdout) with `TERM` not `dumb`. Completed messages remain in native scrollback while the input, completion panel, queue, and status bar stay at the bottom; no alternate screen is used. More than five tool calls are merged into a clickable detail group, with mouse tracking enabled only while that group is interactive. There is no line-mode fallback. Sessions remain under global `~/.agent/sessions/`; resume validates the workspace and replays recent user/assistant text within a 200 KiB display budget. See the [inline TUI guide](../TUI.md) for shortcuts, commands, paste chips, queueing, prompt history, and `NO_COLOR`.

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"bqagent/internal/agent"
@@ -19,94 +18,6 @@ const (
 	channelTurnTimedOutReply   = "处理超时，请稍后重试。"
 	channelTurnFailedReply     = "处理出错，请稍后重试。"
 )
-
-// defaultChannelTurnTimeout bounds one full channel turn (all agent loop
-// iterations and tool calls); each LLM HTTP request is separately bounded by
-// the client's own timeout.
-const defaultChannelTurnTimeout = 10 * time.Minute
-
-const (
-	defaultChannelStageTimeout       = 90 * time.Second
-	defaultChannelStageMaxIterations = 20
-)
-
-// Message-channel entry points use a conservative budget because their delivery
-// constraints differ from WebUI. CHANNEL_AGENT_MAX_ITERATIONS can still override
-// it explicitly; WebUI uses the service's global runaway valve instead.
-const DefaultChannelMaxIterations = 30
-
-var channelTurnTimeoutNanos atomic.Int64
-var channelMaxIterations atomic.Int64
-var channelStageTimeoutNanos atomic.Int64
-var channelStageMaxIterations atomic.Int64
-
-func ChannelTurnTimeout() time.Duration {
-	if nanos := channelTurnTimeoutNanos.Load(); nanos > 0 {
-		return time.Duration(nanos)
-	}
-	return defaultChannelTurnTimeout
-}
-
-func SetChannelTurnTimeout(timeout time.Duration) {
-	if timeout <= 0 {
-		channelTurnTimeoutNanos.Store(0)
-		return
-	}
-	channelTurnTimeoutNanos.Store(int64(timeout))
-}
-
-func ChannelMaxIterations() int {
-	if value := channelMaxIterations.Load(); value > 0 {
-		return int(value)
-	}
-	return DefaultChannelMaxIterations
-}
-
-func SetChannelMaxIterations(maxIterations int) {
-	if maxIterations <= 0 {
-		channelMaxIterations.Store(0)
-		return
-	}
-	channelMaxIterations.Store(int64(maxIterations))
-}
-
-func ChannelStageTimeout() time.Duration {
-	if value := channelStageTimeoutNanos.Load(); value > 0 {
-		return time.Duration(value)
-	}
-	return defaultChannelStageTimeout
-}
-
-func SetChannelStageTimeout(timeout time.Duration) {
-	if timeout <= 0 {
-		channelStageTimeoutNanos.Store(0)
-		return
-	}
-	channelStageTimeoutNanos.Store(int64(timeout))
-}
-
-func ChannelStageMaxIterations() int {
-	if value := channelStageMaxIterations.Load(); value > 0 {
-		return int(value)
-	}
-	return defaultChannelStageMaxIterations
-}
-
-func SetChannelStageMaxIterations(maxIterations int) {
-	if maxIterations <= 0 {
-		channelStageMaxIterations.Store(0)
-		return
-	}
-	channelStageMaxIterations.Store(int64(maxIterations))
-}
-
-func InteractiveChannelStageConfig() agent.StageConfig {
-	return agent.StageConfig{
-		MaxIterations:  ChannelStageMaxIterations(),
-		Timeout:        ChannelStageTimeout(),
-		LoopProtection: true,
-	}
-}
 
 type ChannelConversationState struct {
 	SessionID        string
@@ -197,8 +108,11 @@ func (runner *ChannelTurnRunner) processStopCommand(ctx context.Context, options
 	if dedupeKey != "" && dedupeKey == state.LastCompletedKey {
 		return state, nil
 	}
-	reply := runner.service.stopProcessGroupReply(peerKey, state.SessionID)
-	if err := options.SendReply(ctx, reply); err != nil {
+	response, err := runner.service.HandleTurn(ctx, TurnRequest{SessionID: state.SessionID, PeerKey: peerKey, Message: options.Message})
+	if err != nil {
+		return state, err
+	}
+	if err := options.SendReply(ctx, response.Reply); err != nil {
 		state.LastError = err.Error()
 		_ = options.SaveState(state)
 		return state, err
@@ -227,6 +141,9 @@ func (runner *ChannelTurnRunner) process(ctx context.Context, options ChannelTur
 	}
 
 	var state ChannelConversationState
+	if err := ctx.Err(); err != nil {
+		return state, err
+	}
 	peerKey := strings.TrimSpace(options.PeerKey)
 	dedupeKey := strings.TrimSpace(options.DedupeKey)
 	if isStopCommand(options.Message) {
@@ -234,7 +151,11 @@ func (runner *ChannelTurnRunner) process(ctx context.Context, options ChannelTur
 	}
 	var unlock func()
 	if waitForLock {
-		unlock = runner.locker.Lock(peerKey)
+		var err error
+		unlock, err = runner.locker.LockContext(ctx, peerKey)
+		if err != nil {
+			return state, err
+		}
 	} else {
 		var locked bool
 		unlock, locked = runner.locker.TryLock(peerKey)
@@ -247,6 +168,9 @@ func (runner *ChannelTurnRunner) process(ctx context.Context, options ChannelTur
 		}
 	}
 	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return state, err
+	}
 
 	var err error
 	state, err = options.LoadState()

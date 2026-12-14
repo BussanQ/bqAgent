@@ -145,12 +145,7 @@ func (conversation *acpConversation) SetModel(ctx context.Context, id string) er
 	}
 	for _, model := range conversation.Models().AvailableModels {
 		if model.ModelID == id {
-			saved, release, err := conversation.store.OpenForWrite(conversation.id)
-			if err != nil {
-				return err
-			}
-			defer release()
-			return saved.SetCurrentModel(id)
+			return conversation.service.SelectSessionModelContext(ctx, conversation.id, id)
 		}
 	}
 	return fmt.Errorf("unknown model %q", id)

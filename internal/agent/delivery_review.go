@@ -195,7 +195,6 @@ func (a *Agent) reviewDelivery(ctx context.Context, draft string) (string, error
 		return "", errors.New("复核请求超出上下文预算")
 	}
 	ctx = context.WithValue(ctx, modelProgressLabelKey{}, "正在逐项核对交付依据和证据…")
-	ctx = context.WithValue(ctx, modelPurposeKey{}, "review")
 	ctx = context.WithValue(ctx, internalGenerationKey{}, true)
 	// Retry a malformed review once, with the same candidate and no tools.
 	// Transport retries are already handled by the provider client.
@@ -208,11 +207,7 @@ func (a *Agent) reviewDelivery(ctx context.Context, draft string) (string, error
 		streamCtx := withStreamRetryObserver(ctx, chunks.Reset)
 		onChunk := func(chunk string) { chunks.WriteString(chunk) }
 		var response AssistantMessage
-		if client, ok := a.client.(chatCompletionStreamOptionsClient); ok {
-			response, err = client.CreateChatCompletionStreamWithOptions(streamCtx, a.model, prompt, nil, options, onChunk)
-		} else {
-			response, err = a.client.CreateChatCompletionStream(streamCtx, a.model, prompt, nil, onChunk)
-		}
+		response, err = (Provider{agent: a}).invoke(streamCtx, "review", a.model, modelRequest{messages: prompt, options: options}, onChunk)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}

@@ -197,7 +197,7 @@ func assertForegroundStreamsAndPrintsFinalReplyOnce(t *testing.T, apiType, path 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text := string(log); strings.Count(text, reply) != 1 || !strings.HasSuffix(text, reply+"\n") {
+	if text := string(log); !strings.Contains(text, "[Runtime]") || strings.Count(text, reply) != 1 || !strings.HasSuffix(text, reply+"\n") {
 		t.Fatalf("session log = %q, want one final reply at the end", text)
 	}
 }
@@ -571,17 +571,31 @@ func TestForegroundTaskCapabilityAndLimitedTrace(t *testing.T) {
 }
 
 func TestForegroundTraceUsesSavedAskMode(t *testing.T) {
-	saved, err := session.NewStore(t.TempDir()).Create(session.CreateOptions{})
+	root, home := t.TempDir(), t.TempDir()
+	saved, err := session.NewStore(root, session.Options{AgentDir: filepath.Join(home, ".agent")}).Create(session.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if foregroundTraceMode(saved) != "agent" {
-		t.Fatal("unexpected default mode")
-	}
-	if err = saved.SetCurrentMode("ask"); err != nil {
-		t.Fatal(err)
-	}
-	if foregroundTraceMode(saved) != "ask" {
-		t.Fatal("lost ask mode")
+	env := map[string]string{"HOME": home, "USERPROFILE": home, "LLM_BASE_URL": "https://provider.test/v1", "LLM_API_TYPE": "openai", "RUN_TRACE_ENABLED": "true"}
+	env["LLM_BASE_URL"] = stubForegroundHTTP(t, func(writer http.ResponseWriter, _ *http.Request) { writeChatCompletionStream(writer, "done") })
+	for _, mode := range []string{"agent", "ask"} {
+		if mode == "ask" {
+			if err := saved.SetCurrentMode("ask"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), nil, &out, &stderr, []string{"--resume", saved.ID(), "hello"}, func(k string) string { return env[k] }, runDeps{getwd: func() (string, error) { return root, nil }})
+		if code != 0 {
+			t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+		}
+		saved, err = session.NewStore(root, session.Options{AgentDir: filepath.Join(home, ".agent")}).Open(saved.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		trace, err := apptrace.NewStore(root).Load(saved.Meta().LastRunID)
+		if err != nil || trace.Kind != mode {
+			t.Fatalf("expected %s, trace=%+v err=%v", mode, trace, err)
+		}
 	}
 }

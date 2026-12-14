@@ -27,7 +27,7 @@ func TestServicePersistsTurnOutcomeIndependentOfTaskProgress(t *testing.T) {
 				phase = "commentary"
 			}
 			client.responses = append(client.responses, agent.AssistantMessage{Content: "answer", Phase: phase})
-			service := NewService(ServiceOptions{TaskToolEnabled: true, WorkspaceRoot: t.TempDir(), Client: client, Model: "test", SystemPrompt: "test"})
+			service := NewService(ServiceOptions{RunTraceEnabled: true, TaskToolEnabled: true, WorkspaceRoot: t.TempDir(), Client: client, Model: "test", SystemPrompt: "test"})
 			result, err := service.HandleTurnWithOptions(context.Background(), TurnRequest{Message: "work", TurnID: "test-turn"}, TurnOptions{MaxIterations: len(client.responses)})
 			want := status
 			if status == turn.Blocked || status == turn.AwaitingInput {
@@ -38,10 +38,7 @@ func TestServicePersistsTurnOutcomeIndependentOfTaskProgress(t *testing.T) {
 			if err != nil || result.Outcome.Status != want || result.TurnID != "test-turn" {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
-			saved, err := service.store.Open(result.SessionID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			saved := assertTurnCommitted(t, service, result)
 			if string(saved.Meta().Status) != string(want) || saved.Meta().LastTurnOutcome == nil || saved.Meta().LastTurnOutcome.Status != want {
 				t.Fatalf("meta=%+v", saved.Meta())
 			}
@@ -61,6 +58,9 @@ func TestWebUIUsesSharedMessageSnapshotsAndOutcome(t *testing.T) {
 	var done webUIDoneEvent
 	for _, raw := range strings.Split(response.Body.String(), "\n\n") {
 		lines := strings.Split(raw, "\n")
+		if strings.HasPrefix(lines[0], "id: ") {
+			lines = lines[1:]
+		}
 		if len(lines) < 2 {
 			continue
 		}

@@ -3,7 +3,9 @@
 package turn
 
 import (
+	"context"
 	"crypto/rand"
+	"errors"
 )
 
 type Status string
@@ -33,6 +35,19 @@ type Outcome struct {
 	TaskRelation       Relation `json:"task_relation,omitempty"`
 	TaskStatus         string   `json:"task_status,omitempty"`
 	Notice             string   `json:"notice,omitempty"`
+}
+
+// Resolve preserves the model's explicit stop reason on success and gives
+// cancellation the same meaning at the API, session and trace boundaries.
+func (o *Outcome) Resolve(err error) {
+	switch {
+	case errors.Is(err, context.Canceled):
+		o.Set(Interrupted, err.Error())
+	case err != nil:
+		o.Set(Failed, err.Error())
+	case o.Status == "":
+		o.Status = Completed
+	}
 }
 
 func (o *Outcome) Set(status Status, reason string) {

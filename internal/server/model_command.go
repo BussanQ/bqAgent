@@ -1,6 +1,8 @@
 package server
 
 import (
+	appruntime "bqagent/internal/runtime"
+	"context"
 	"fmt"
 	"strings"
 
@@ -88,34 +90,41 @@ func (service *Service) modelIsConfigured(modelID string) bool {
 	return false
 }
 
-func (service *Service) setSessionModel(sessionID, model string) error {
-	service = service.withLLMSnapshot()
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return nil
-	}
-	canonicalID, err := session.CanonicalID(sessionID)
-	if err != nil {
+// SelectSessionModel retains the synchronous API for existing clients.
+func (service *Service) SelectSessionModel(sessionID, model string) error {
+	return service.SelectSessionModelContext(context.Background(), sessionID, model)
+}
+
+// SelectSessionModelContext serializes changes with turns and honors a
+// cancelled transport while it waits. A restored model remains selectable
+// even after it disappears from the current configuration.
+func (service *Service) SelectSessionModelContext(ctx context.Context, sessionID, model string) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	unlock := service.locker.Lock(canonicalID)
-	defer unlock()
-	savedSession, release, err := service.store.OpenForWrite(canonicalID)
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	saved, release, err := appruntime.AcquireSession(ctx, service.store, sessionID, service.locker)
 	if err != nil {
 		return err
 	}
 	defer release()
-	modelID, ok := service.resolveConfiguredModel(model)
+	service = service.withLLMSnapshot()
+	id, ok := service.resolveConfiguredModel(model)
 	if !ok {
-		return fmt.Errorf("unknown model %q", model)
+		if model == service.effectiveModel(saved) {
+			return nil
+		}
+		if model != service.model {
+			return fmt.Errorf("unknown model %q", model)
+		}
+		id = model
 	}
-	return savedSession.SetCurrentModel(modelID)
-}
-
-// SelectSessionModel applies a configured model to an existing session. It is
-// used by interactive clients after changing the active Provider.
-func (service *Service) SelectSessionModel(sessionID, model string) error {
-	return service.setSessionModel(sessionID, model)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return saved.SetCurrentModel(id)
 }
 
 func (service *Service) handleModelCommand(message string, savedSession *session.Session) (string, bool, error) {

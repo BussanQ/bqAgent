@@ -146,13 +146,7 @@ func (a *Agent) RunTurn(ctx context.Context, messages []map[string]any, maxItera
 	if !a.reopenStaleCompletion(state) {
 		a.markStaleTask(state)
 	}
-	if err != nil {
-		status := turn.Failed
-		if errors.Is(err, context.Canceled) {
-			status = turn.Interrupted
-		}
-		state.outcome.Set(status, err.Error())
-	}
+	state.outcome.Resolve(err)
 	state.applyDeclaredOutcome()
 	// Historical progress snapshots do not determine the current turn result.
 	if a.task != nil {

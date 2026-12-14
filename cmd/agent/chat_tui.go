@@ -352,7 +352,7 @@ func (backend *tuiBackend) SaveProvider(ctx context.Context, sessionID string, i
 	}
 	backend.service.ConfigureLLM(provider.ID, agent.NormalizeAPIType(provider.APIType), apiKey, provider.BaseURL, provider.DefaultModel, provider.Models, provider.ModelDisplayNames)
 	if strings.TrimSpace(sessionID) != "" {
-		if err := backend.service.SelectSessionModel(sessionID, provider.DefaultModel); err != nil {
+		if err := backend.service.SelectSessionModelContext(ctx, sessionID, provider.DefaultModel); err != nil {
 			return apptui.RuntimeInfo{}, err
 		}
 	}

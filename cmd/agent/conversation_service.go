@@ -19,10 +19,14 @@ import (
 )
 
 func newConversationService(ctx context.Context, getenv func(string) string, ws *workspace.Workspace, systemPrompt string, statusWriter io.Writer) (*appserver.Service, *extagent.Broker) {
+	return buildConversationService(ctx, getenv, ws, systemPrompt, statusWriter, true)
+}
+
+func buildConversationService(ctx context.Context, getenv func(string) string, ws *workspace.Workspace, systemPrompt string, statusWriter io.Writer, interactive bool) (*appserver.ConversationService, *extagent.Broker) {
 	var externalBroker *extagent.Broker
 	diagnostics := workspaceDoctor(ws, getenv, func() ([]extagent.DetectionStatus, bool) { return externalBroker.DetectionSnapshot() })
 	runtimeConfig := runtimeConfigFromSources(getenv, ws.AgentDir())
-	runtime := appruntime.Factory{
+	factory := appruntime.Factory{
 		Config:          runtimeConfig,
 		WorkspaceRoot:   ws.Root,
 		AgentDir:        ws.AgentDir(),
@@ -32,22 +36,38 @@ func newConversationService(ctx context.Context, getenv func(string) string, ws 
 		MCPConfigPaths:  ws.MCPConfigPaths(),
 		MCPReport:       diagnostics.RecordMCP,
 		LogWriter:       statusWriter,
-	}.BuildBackground(ctx)
+	}
+	var runtime appruntime.Runtime
+	if interactive {
+		runtime = factory.BuildBackground(ctx)
+	} else {
+		runtime = factory.Build(ctx)
+	}
 
 	externalConfig := extagent.ConfigFromEnv(getenv, ws.Root)
-	if statusWriter != nil {
-		fmt.Fprintln(statusWriter, "external-agent detection=background")
+	newBroker := extagent.NewLazyBroker
+	if interactive {
+		newBroker = extagent.NewDetectingBroker
+		if statusWriter != nil {
+			fmt.Fprintln(statusWriter, "external-agent detection=background")
+		}
 	}
-	externalBroker = extagent.NewDetectingBroker(ctx, extagent.NewStateStore(ws.Root, session.Options{AgentDir: ws.AgentDir()}), externalConfig, nil, func(detections map[extagent.AgentName]extagent.DetectionResult) {
+	externalBroker = newBroker(ctx, extagent.NewStateStore(ws.Root, session.Options{AgentDir: ws.AgentDir()}), externalConfig, nil, func(detections map[extagent.AgentName]extagent.DetectionResult) {
 		if statusWriter != nil {
 			for _, status := range extagent.FormatStatuses(detections) {
 				log.Printf("external-agent %s", status)
 			}
 		}
 	})
-	subagentManager := subagent.NewManager(ws.Root, externalBroker, runtime.RunTraceEnabled)
+	// A short-lived CLI must not adopt pending workers from another process.
+	var subagentManager *subagent.Manager
+	if interactive {
+		subagentManager = subagent.NewManager(ws.Root, externalBroker, runtime.RunTraceEnabled)
+	} else {
+		subagentManager = subagent.NewOneShotManager(ws.Root, externalBroker, runtime.RunTraceEnabled)
+	}
 
-	service := appserver.NewService(appserver.ServiceOptions{
+	service := appserver.NewConversationService(appserver.ServiceOptions{
 		ProviderID:        runtimeConfig.ProviderID,
 		MCP:               runtime.MCP,
 		Doctor:            diagnostics,

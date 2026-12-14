@@ -484,7 +484,19 @@ func TestRunConversationRecoversRepeatedTaskUpdateWithoutStageProtection(t *test
 	if err != nil || result != "分析完成" || updates != 3 || reads != 1 {
 		t.Fatalf("result=%q updates=%d reads=%d err=%v", result, updates, reads, err)
 	}
-	recoveryMessage := client.messages[3][len(client.messages[3])-2]
+	// Task snapshots are optional. Bind the assertion to the actual tool result.
+	var recoveryMessage map[string]any
+	for _, row := range client.messages[3] {
+		if row["tool_call_id"] == "tu-3" {
+			if recoveryMessage != nil {
+				t.Fatal("duplicate recovery result for tu-3")
+			}
+			recoveryMessage = row
+		}
+	}
+	if recoveryMessage == nil {
+		t.Fatal("missing recovery result for tu-3")
+	}
 	prompt, _ := recoveryMessage["content"].(string)
 	if !strings.Contains(prompt, "not task progress") || !strings.Contains(prompt, "substantive tool") {
 		t.Fatalf("recovery prompt = %q", prompt)
