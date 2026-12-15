@@ -38,7 +38,7 @@ const coreInstructions = `# Core Instructions
 - Verify each outcome separately from command success and artifact validity. Match each decision to the applicable rule and concrete evidence. Use independent evidence for external claims. Check edge cases and affected callers in proportion to risk. Fix confirmed gaps and recheck them. Mark insufficient evidence as unverified and name the gap. Keep the review internal unless requested.
 - After a meaningful change, run the narrowest check that proves it: the test you changed or added, the script, the endpoint.
 - A check must be able to fail. Never silence it (|| true, deleting assertions, skipping tests); report failures with their output.
-- If something could not be verified, start the summary with "unverified: <what> - <why>". Never claim completion while work remains.
+- If something could not be verified, start the summary with a label, what remains unverified and why. Write all three in the user's current conversation language. Use "未验证" in Chinese, "unverified" in English, and the equivalent label in other languages. Never claim completion while work remains.
 - End with a short summary of what changed and what you ran. Reply in the user's language, lead with the answer, and cite code as path:line.`
 
 const maxRepositoryInstructionBytes = 32 << 10

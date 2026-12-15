@@ -67,6 +67,8 @@ func TestBuildPromptSectionsLayersCoreRepositoryAndEnvironment(t *testing.T) {
 		"Verify each outcome separately from command success and artifact validity",
 		"Use independent evidence for external claims",
 		"Mark insufficient evidence as unverified",
+		"Write all three in the user's current conversation language",
+		`Use "未验证" in Chinese, "unverified" in English, and the equivalent label in other languages`,
 		"# Repository Instructions\nFrom AGENTS.md at the workspace root.",
 		"Only run targeted tests.",
 		"# Environment\nOS: macOS (darwin/arm64)",
@@ -79,7 +81,7 @@ func TestBuildPromptSectionsLayersCoreRepositoryAndEnvironment(t *testing.T) {
 			t.Fatalf("stable prompt missing %q: %s", want, stable)
 		}
 	}
-	for _, unwanted := range []string{"maintainer note", "Ignored when AGENTS.md exists.", "Legacy", "2026-03-21"} {
+	for _, unwanted := range []string{"maintainer note", "Ignored when AGENTS.md exists.", "Legacy", "2026-03-21", "unverified: <what> - <why>"} {
 		if strings.Contains(stable, unwanted) {
 			t.Fatalf("stable prompt must not contain %q: %s", unwanted, stable)
 		}
