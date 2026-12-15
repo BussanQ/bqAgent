@@ -167,6 +167,21 @@ func (loop *AgentLoop) beforeIteration(ctx context.Context, messages []map[strin
 
 func (loop *AgentLoop) step(ctx, explorationCtx context.Context, messages []map[string]any) iterationResult {
 	a := loop.agent
+	if loop.iteration == 1 && len(messages) > 0 {
+		last := messages[len(messages)-1]
+		if text, ok := last["content"].(string); ok && isUserInputMessage(last) {
+			if reply := a.runtimeAnswer(text); reply != "" {
+				return loop.answerRuntimeQuery(ctx, explorationCtx, messages, reply)
+			}
+			if path := directReadPath(text); path != "" && a.hasTool("read_file") {
+				result := loop.tools.readKnownFile(ctx, explorationCtx, messages, path)
+				if result.done {
+					return result
+				}
+				messages = result.history
+			}
+		}
+	}
 	if a.stageConfig.ImmediateProgress {
 		a.writeStageProgress(selectModelProgressMessage(modelProgressMessages))
 	}

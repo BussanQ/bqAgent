@@ -58,6 +58,10 @@ func TestBuildPromptSectionsLayersCoreRepositoryAndEnvironment(t *testing.T) {
 	}
 	for _, want := range []string{
 		"When edits to different files are already known and independent, emit their edit_file calls in the same response. Wait for a tool result when a later edit depends on it. Verify the batch together.",
+		"Answer simple runtime questions directly from current runtime facts.",
+		"The workspace root is the working directory for tools.",
+		"For a known file path, call read_file directly.",
+		"only when its path is unknown or the direct read reports a missing path",
 		"Keep all requirements the user has not superseded",
 		"revise the assumption or strategy before retrying",
 		"Verify each outcome separately from command success and artifact validity",

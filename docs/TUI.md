@@ -141,7 +141,7 @@ Herdr support is automatic only when all four Herdr environment variables above 
 
 `ENABLE_TASK_TOOL` 默认关闭。设置为 `true` 后，内置 Run 模式和单次 CLI 会提供 `task_update` 和 `task_scope`，用于维护多步骤任务、区分当前目标和独立问题。关闭时隐藏工具和已保存的任务，保留原文件。Ask 不恢复或修改编程任务。模型应在修改前登记原始目标、验收项和剩余工作，并在取得进展后记录实际验证结果。状态保存在当前会话的 `task.json`，独立于对话压缩；恢复会话或发送“继续”“改完了吗”时会重新注入当前目标与未完成项。`task_update` 是唯一的持久化进度记录（`todo_write` 已移除）：验收项（criteria）、剩余工作（remaining）和状态（status）驱动 TUI 与 WebUI 的任务进度显示。参数为对象而非 JSON 字符串：首次用 `state` 创建任务（含 goal、status、criteria），之后用 `update` 只提交变化的字段——status、reason、按索引标记的 criteria、remaining、verification，未提及的字段保持不变，避免每步重发整份记录；同一 command 的 verification 会替换旧条目。更新不能修改 goal 与验收项描述，改变范围仍需 `replace_goal` 加完整 `state`。验证被拒时错误以原因为先、命令缩略在后（保留首尾），并标明是第几条 verification，避免长命令淹没原因导致重复提交同一条记录。界面只接收保存成功的完整任务快照，恢复会话时直接读取 `task.json`；验收项全部勾选但状态仍为 active 或仍有剩余验证时，不显示任务已完成。进度面板列出全部验收项，不再只显示前三项。TUI 每轮提交时都会清空上一轮的进度面板，由本轮开始时 agent 发送的快照重新填充：未结束（active / blocked / awaiting_input）的任务随即恢复显示；已 completed 或 cancelled 的任务快照为 null，不再作为当前进度显示。Ask 模式与外部 Agent 后端不发送任务快照，因此这类回合中面板为空。恢复会话时同样只显示未结束的任务。`task.json` 仍然保留，供历史查看和范围变更判断。模型应在阶段变化、取得验收证据、被阻塞或范围变化时更新，不必在每次工具调用后重复计划。普通问答和小型单步修改不必创建任务，Ask 模式不暴露此写入工具。
 
-运行时可在交付前检查明确要求的文件并复核候选答复。相同文件错误且内容无变化、连续复核失败各自默认最多 3 次。用尽预算后，历史会显示本轮未完成的说明。Ask 不要求创建文件。被否决的候选和复核意见不会进入后续会话输入。回复速度只统计对外生成，Trace 按用途另计复核、摘要和阶段总结。
+交付前的模型复核默认关闭，启动前设置 `ENABLE_DELIVERY_REVIEW=true` 可开启按需复核。运行时仍会独立检查明确要求的交付文件。相同文件错误且内容无变化、连续复核失败各自默认最多 3 次。用尽预算后，历史会显示本轮未完成的说明。Ask 不要求创建文件。被否决的候选和复核意见不会进入后续会话输入。回复速度只统计对外生成，Trace 按用途另计复核、摘要和阶段总结。
 
 如需转换现有 full 会话，先退出该会话，在原工作区单独运行 `bqagent --compact-session <id>`。若转换后尚无新写入，可用 `bqagent --restore-full-session <id>` 恢复。详见[会话备份与恢复](doc.md#会话与后台模式)。
 

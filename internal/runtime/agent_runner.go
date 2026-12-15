@@ -65,6 +65,7 @@ func (runtime Runtime) NewAgentWithProgress(logWriter io.Writer, progressWriter 
 		Context:                 runtime.Context,
 		BashJobs:                runtime.BashJobs,
 		InvestigationRoundLimit: runtime.InvestigationRoundLimit,
+		DeliveryReviewEnabled:   runtime.DeliveryReviewEnabled,
 	}}
 	return runner.bind()
 }

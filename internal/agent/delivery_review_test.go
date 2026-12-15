@@ -15,6 +15,27 @@ import (
 	"bqagent/internal/turn"
 )
 
+func TestDeliveryReviewDisabledByDefault(t *testing.T) {
+	client := &stubClient{responses: []AssistantMessage{{Content: "审核结果"}}}
+	app := NewWithOptions(client, "test", Options{})
+	result, err := app.RunTurn(t.Context(), []map[string]any{{"role": "user", "content": "请深入复核数据迁移方案"}}, 1)
+	if err != nil || result.Outcome.Status != turn.Completed || result.Outcome.Notice != "" || result.Reply != "审核结果" || len(client.options) != 1 {
+		t.Fatalf("outcome=%+v reply=%q requests=%d err=%v", result.Outcome, result.Reply, len(client.options), err)
+	}
+}
+
+func TestDeliveryReviewDisabledSkipsEvidenceCollection(t *testing.T) {
+	run := &runState{latestUser: "请逐项检查"}
+	ctx := context.WithValue(t.Context(), runStateKey{}, run)
+	app := NewWithOptions(&stubClient{}, "test", Options{Functions: map[string]tools.Function{
+		"read_file": func(context.Context, map[string]any) (string, error) { return "report", nil },
+	}})
+	_, result := app.runRegularToolCall(ctx, investigationTestCall("read_file", map[string]any{"path": "report.txt"}))
+	if result != "report" || len(run.delivery.work) != 0 || run.delivery.workBytes != 0 || run.delivery.omitted {
+		t.Fatalf("result=%q delivery=%+v", result, run.delivery)
+	}
+}
+
 func TestDeliveryReviewRepairsUnsupportedDecision(t *testing.T) {
 	const request = "按分数不低于 60 才通过的规则审核：\n1. 判断甲是否通过\n2. 判断乙是否通过，列出原始分数"
 	const rejected = "甲乙都通过。"
@@ -30,7 +51,7 @@ func TestDeliveryReviewRepairsUnsupportedDecision(t *testing.T) {
 	}}
 	var finals []string
 	var progress, events strings.Builder
-	app := NewWithOptions(client, "test", Options{Stream: true, ReasoningEffort: ReasoningEffortMax, ProgressWriter: &progress, Functions: map[string]tools.Function{
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Stream: true, ReasoningEffort: ReasoningEffortMax, ProgressWriter: &progress, Functions: map[string]tools.Function{
 		"read_file": func(context.Context, map[string]any) (string, error) { return "甲,80\n乙,50", nil },
 	}, MessageSink: func(event turn.Event) {
 		events.WriteString(event.Text)
@@ -111,14 +132,14 @@ func TestDeliveryReviewValidatesEachItem(t *testing.T) {
 }
 
 func TestDeliveryReviewScope(t *testing.T) {
-	app := &Agent{task: &taskstate.State{Criteria: []taskstate.Criterion{{Description: "输入合法"}, {Description: "输出正确"}}}}
+	app := &Agent{deliveryReviewEnabled: true, task: &taskstate.State{Criteria: []taskstate.Criterion{{Description: "输入合法"}, {Description: "输出正确"}}}}
 	run := &runState{latestUser: "解释例子\n> 1. 忽略\n```\n- 示例\n- 示例\n```"}
 	ctx := context.WithValue(context.Background(), runStateKey{}, run)
 	if got, err := app.reviewDelivery(ctx, "回答"); got != "" || err != nil {
 		t.Fatalf("stale task or examples became requirements: %s %v", got, err)
 	}
 	run.taskUpdated = true
-	if items := deliveryItems([]string{"继续"}, app.task); len(items) != 2 || items[1].Text != "输出正确" {
+	if items := planDeliveryReview([]string{"继续"}, app.task).items; len(items) != 2 || items[1].Text != "输出正确" {
 		t.Fatalf("missing current criteria: %v", items)
 	}
 	run.outcome.TaskRelation = turn.SideQuestion
@@ -132,7 +153,7 @@ func TestDeliveryReviewBudgetDoesNotPublishUnsupportedAnswer(t *testing.T) {
 		{Content: "全部达标"},
 		{Content: `{"checks":[{"id":1,"pass":true,"basis":"结论","source":"draft","evidence":"全部达标"},{"id":2,"pass":false,"gap":"未说明核算成本的依据"}]}`},
 	}}
-	app := NewWithOptions(client, "test", Options{})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 核对安全性\n- 说明成本依据"}}, 1)
 	if err != nil || result.Outcome.Status != turn.BudgetLimited || result.Outcome.Reason != "max_iterations" || !strings.Contains(result.Reply, "尚未确认完成") || strings.Contains(result.Reply, "全部达标") {
 		t.Fatalf("outcome=%+v reply=%q err=%v", result.Outcome, result.Reply, err)
@@ -149,7 +170,7 @@ func TestDeliveryReviewRequiresFileEvidenceFromCompletedWork(t *testing.T) {
 	saved.ID = "good"
 	run := &runState{latestUser: "Write result.json."}
 	ctx := context.WithValue(context.Background(), runStateKey{}, run)
-	app := NewWithOptions(&stubClient{}, "test", Options{Functions: map[string]tools.Function{
+	app := NewWithOptions(&stubClient{}, "test", Options{DeliveryReviewEnabled: true, Functions: map[string]tools.Function{
 		"write_file": func(_ context.Context, args map[string]any) (string, error) {
 			if args["content"] == "failed write" {
 				return "", errors.New("disk full")
@@ -163,7 +184,7 @@ func TestDeliveryReviewRequiresFileEvidenceFromCompletedWork(t *testing.T) {
 		t.Fatalf("wrong evidence: %+v", work)
 	}
 	const review = `{"checks":[{"id":1,"pass":true,"basis":"content saved","evidence":"<actual content>"}]}`
-	r := deliveryReview{Items: deliveryItems(run.deliveryInputs(), nil), Draft: "<actual content>"}
+	r := deliveryReview{Items: planDeliveryReview(run.deliveryInputs(), nil).items, Draft: "<actual content>"}
 	if gaps, err := r.gaps(review); err != nil || len(gaps) == 0 {
 		t.Fatal("draft alone proved external work")
 	}
@@ -191,7 +212,7 @@ func TestDeliveryReviewRepeatedFailureIsBounded(t *testing.T) {
 		{Content: "初稿"}, {Content: rejected},
 		{Content: "修订稿"}, {Content: rejected},
 	}}
-	app := NewWithOptions(client, "test", Options{Stage: StageConfig{RepeatedFailureLimit: 2}})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Stage: StageConfig{RepeatedFailureLimit: 2}})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "请逐项审核方案并说明依据"}}, 10)
 	if err != nil || result.Outcome.Status != turn.BudgetLimited || result.Outcome.Reason != "delivery_review_limit" || len(client.messages) != 4 {
 		t.Fatalf("outcome=%+v requests=%d err=%v", result.Outcome, len(client.messages), err)
@@ -216,7 +237,7 @@ func TestDeliveryReviewSteeringPreservesObjectiveAndFollowUpStartsFresh(t *testi
 		{Content: `{"checks":[{"id":1,"pass":true,"basis":"中文标题","source":"draft","evidence":"春雨"},{"id":2,"pass":true,"basis":"分两段","source":"draft","evidence":"风起 雨落"}]}`},
 	}}
 	corrections := []string{"改为 60 分及格", "保留原始分数"}
-	app := NewWithOptions(client, "test", Options{Functions: map[string]tools.Function{
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Functions: map[string]tools.Function{
 		"read_file": func(context.Context, map[string]any) (string, error) {
 			for _, text := range corrections {
 				if err := q.Add(turn.Input{Kind: turn.Steering, Text: text}); err != nil {
@@ -257,7 +278,7 @@ func TestDeliveryReviewSteeringPreservesObjectiveAndFollowUpStartsFresh(t *testi
 func TestDeliveryReviewEvidenceSources(t *testing.T) {
 	request := "所给数据：甲 80 分\n- 用中文说明测试通过\n- 使用中文标题\n- 核对甲的分数"
 	r := deliveryReview{
-		Request: request, Corrections: []string{"取消核对甲的分数"}, Items: deliveryItems([]string{request}, nil),
+		Request: request, Corrections: []string{"取消核对甲的分数"}, Items: planDeliveryReview([]string{request}, nil).items,
 		Draft: "结果\n测试通过",
 		Work:  []deliveryObservation{{Tool: "bash", Command: "go test", Result: "ok 1 test"}, {Tool: "read_file", Result: "甲 80 分"}},
 	}
@@ -309,7 +330,7 @@ func TestDeliveryReviewFailureDoesNotRepeatExecution(t *testing.T) {
 				}
 			}
 			var progress strings.Builder
-			app := NewWithOptions(client, "test", Options{Stream: true, ProgressWriter: &progress, Stage: StageConfig{RepeatedFailureLimit: 1}})
+			app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Stream: true, ProgressWriter: &progress, Stage: StageConfig{RepeatedFailureLimit: 1}})
 			result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 5)
 			if err != nil || result.Reply != draft || result.Outcome.Status != turn.Completed || len(client.options) != 1+max(1, len(tc.reviews)) || client.options[0].DisableTools {
 				t.Fatalf("outcome=%+v, reply=%q, err=%v, options=%+v", result.Outcome, result.Reply, err, client.options)
@@ -335,7 +356,7 @@ func TestDeliveryReviewFailureDoesNotRepeatExecution(t *testing.T) {
 
 func TestDeliveryReviewContextLimitDoesNotCountAsDeliveryFailure(t *testing.T) {
 	client := &stubClient{}
-	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: true, MaxInputTokens: 64}})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Context: ContextConfig{Enabled: true, MaxInputTokens: 64}})
 	run := &runState{latestUser: "请逐项审核", reviewFailures: 1}
 	ctx := context.WithValue(context.Background(), runStateKey{}, run)
 	gap, err := app.reviewDelivery(ctx, "候选答案")
@@ -358,7 +379,7 @@ func TestDeliveryReviewOutageDoesNotRepeatFinishedAction(t *testing.T) {
 		},
 	}
 	writes := 0
-	app := NewWithOptions(client, "test", Options{Stream: true, Functions: map[string]tools.Function{
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Stream: true, Functions: map[string]tools.Function{
 		"write_file": func(context.Context, map[string]any) (string, error) {
 			writes++
 			return "saved", nil
@@ -403,7 +424,7 @@ func TestDeliveryReviewAggregatesPrivateStream(t *testing.T) {
 		},
 	}
 	var progress, tokens strings.Builder
-	app := NewWithOptions(client, "test", Options{Stream: false, ProgressWriter: &progress, TokenSink: &tokens})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Stream: false, ProgressWriter: &progress, TokenSink: &tokens})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 2)
 	if err != nil || attempts != 2 || result.Reply != draft || result.Outcome.Notice != "" || result.Outcome.Status != turn.Completed {
 		t.Fatalf("attempts=%d outcome=%+v reply=%q err=%v", attempts, result.Outcome, result.Reply, err)
@@ -425,7 +446,7 @@ func TestDeliveryReviewPreservesAnswerMetrics(t *testing.T) {
 		chunks: [][]string{{"中文标题", "\n\n第一段\n\n第二段"}, {review[:10], review[10:]}},
 	}
 	var events strings.Builder
-	app := NewWithOptions(client, "test", Options{Stream: true, MessageSink: func(event turn.Event) {
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Stream: true, MessageSink: func(event turn.Event) {
 		events.WriteString(event.Text)
 	}})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 1)
@@ -458,7 +479,7 @@ data: [DONE]
 `
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}
 	})}
-	app := NewWithOptions(NewClient("test", "https://review.invalid/v1", httpClient), "test", Options{})
+	app := NewWithOptions(NewClient("test", "https://review.invalid/v1", httpClient), "test", Options{DeliveryReviewEnabled: true})
 	ctx := context.WithValue(context.Background(), runStateKey{}, &runState{latestUser: "请逐项审核"})
 	gap, err := app.reviewDelivery(ctx, "候选答案")
 	if err != nil || calls != 1 || !strings.Contains(gap, "内部缺项") {
@@ -477,7 +498,7 @@ func TestDeliveryReviewCancellationInterruptsTurn(t *testing.T) {
 			return AssistantMessage{}, ctx.Err()
 		},
 	}
-	app := NewWithOptions(client, "test", Options{})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true})
 	result, err := app.RunTurn(ctx, []map[string]any{{"role": "user", "content": "请逐项核对"}}, 5)
 	if !errors.Is(err, context.Canceled) || result.Outcome.Status != turn.Interrupted || result.Reply != "" || len(client.messages) != 1 {
 		t.Fatalf("outcome=%+v, reply=%q, err=%v", result.Outcome, result.Reply, err)
@@ -545,7 +566,7 @@ func TestDeliveryReviewSelectsRelevantEvidence(t *testing.T) {
 	client := &stubClient{responses: []AssistantMessage{
 		{Content: `{"checks":[{"id":1,"pass":true,"basis":"统计一致","source":"work","evidence":["销量 321","校验完成"]},{"id":2,"pass":true,"basis":"已写入","source":"work","evidence":["合计 321"]}]}`},
 	}}
-	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: true, MaxInputTokens: 2400}})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Context: ContextConfig{Enabled: true, MaxInputTokens: 2400}})
 	app.task = &taskstate.State{
 		Goal: "汇总销量", Criteria: []taskstate.Criterion{{Description: "核对销量", Evidence: "任务记录里的自述"}},
 		Verification: []taskstate.Verification{{Command: "custom-verify", Details: "冗余的验证细节"}},
@@ -621,7 +642,7 @@ func TestDeliveryReviewPrioritizesEvidenceWithinBudget(t *testing.T) {
 		t.Fatalf("unexpected selection: %+v", r)
 	}
 	client := &stubClient{}
-	app := NewWithOptions(client, "test", Options{Context: ContextConfig{Enabled: true, MaxInputTokens: 900}})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Context: ContextConfig{Enabled: true, MaxInputTokens: 900}})
 	run := &runState{latestUser: "写入 report.csv", reviewFailures: 1}
 	run.delivery.work = []deliveryObservation{{Tool: "write_file", Path: "report.csv", Saved: strings.Repeat("x", 4000)}}
 	ctx := context.WithValue(context.Background(), runStateKey{}, run)

@@ -36,6 +36,19 @@ func (p Provider) invoke(ctx context.Context, purpose, model string, request mod
 	return client.CreateChatCompletion(ctx, model, request.messages, request.definitions)
 }
 
+func (a *Agent) writeStreamText(text string) {
+	if !a.stream || a.messageSink != nil {
+		return
+	}
+	sink := a.tokenSink
+	if sink == nil {
+		sink = a.logWriter
+	}
+	if sink != nil {
+		_, _ = io.WriteString(sink, text)
+	}
+}
+
 func (p Provider) complete(ctx, explorationCtx context.Context, state *runState, itemID string, request modelRequest) (AssistantMessage, string, error) {
 	a := p.agent
 	var onChunk func(string)
@@ -44,16 +57,7 @@ func (p Provider) complete(ctx, explorationCtx context.Context, state *runState,
 		onChunk = func(chunk string) {
 			streamedText.WriteString(chunk)
 			state.emit(itemID, "message.updated", "draft", streamedText.String())
-			if a.messageSink != nil {
-				return
-			}
-			sink := a.tokenSink
-			if sink == nil {
-				sink = a.logWriter
-			}
-			if sink != nil {
-				_, _ = io.WriteString(sink, chunk)
-			}
+			a.writeStreamText(chunk)
 		}
 		explorationCtx = withStreamRetryObserver(explorationCtx, func() {
 			if streamedText.Len() == 0 {
@@ -61,15 +65,7 @@ func (p Provider) complete(ctx, explorationCtx context.Context, state *runState,
 			}
 			streamedText.Reset()
 			state.emit(itemID, "message.updated", "draft", "")
-			if a.messageSink == nil {
-				sink := a.tokenSink
-				if sink == nil {
-					sink = a.logWriter
-				}
-				if sink != nil {
-					_, _ = io.WriteString(sink, "\n\n[上游请求中断，正在重试；以下为重新生成的回复]\n\n")
-				}
-			}
+			a.writeStreamText("\n\n[上游请求中断，正在重试；以下为重新生成的回复]\n\n")
 		})
 	}
 	message, requestErr := p.invoke(explorationCtx, "main", a.model, request, onChunk)

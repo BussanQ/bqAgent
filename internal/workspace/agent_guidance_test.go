@@ -38,6 +38,7 @@ func TestDefaultAgentGuidanceLoadsWithoutToolsDocument(t *testing.T) {
 			}
 			for _, guidance := range []string{
 				"The tools exposed in the current request are the source of truth",
+				"Read known paths directly with read_file.",
 				"Before using a relevant skill, read its complete SKILL.md with read_file.",
 			} {
 				if !strings.Contains(string(content), guidance) || !strings.Contains(prompt, guidance) {
@@ -213,5 +214,25 @@ func TestEnsureDefaultsMigratesTaskUpdateDefaultButKeepsCustomizedCopy(t *testin
 		if string(got) != want {
 			t.Fatalf("%s AGENT.md migrated incorrectly: %q", name, got)
 		}
+	}
+}
+
+func TestEnsureDefaultsMigratesSearchFirstGuidance(t *testing.T) {
+	current, err := defaultFiles.ReadFile("defaults/AGENT.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := strings.Replace(string(current),
+		"Read known paths directly with read_file. Use glob or grep to locate a file only if the path is unknown or missing.",
+		"Locate code with glob and grep, then read the relevant parts with read_file.", 1)
+	ws := &Workspace{Root: t.TempDir(), GlobalAgentDir: filepath.Join(t.TempDir(), ".agent")}
+	path := filepath.Join(ws.AgentDir(), "AGENT.md")
+	writeTestFiles(t, map[string]string{path: previous})
+	if err := ws.EnsureDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(current) || previous == string(current) {
+		t.Fatalf("default not upgraded: %s, err=%v", got, err)
 	}
 }

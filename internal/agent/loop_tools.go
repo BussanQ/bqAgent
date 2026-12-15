@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -56,6 +57,7 @@ func (a *Agent) hasSpecialToolCalls(toolCalls []ToolCall) bool {
 }
 
 type toolResult struct {
+	err     error
 	content string
 	images  []tools.ToolImage
 }
@@ -73,7 +75,7 @@ func (a *Agent) runReadBatch(ctx context.Context, calls []ToolCall) []toolResult
 				if i >= len(calls) {
 					return
 				}
-				_, results[i].content, results[i].images = a.runRegularToolCallWithImages(ctx, calls[i])
+				results[i] = a.runRegularToolCallWithImages(ctx, calls[i])
 			}
 		})
 	}
@@ -87,12 +89,13 @@ func (a *Agent) runReadBatch(ctx context.Context, calls []ToolCall) []toolResult
 	return results
 }
 
-func (a *Agent) invalidToolArguments(call ToolCall, result string, duration time.Duration) (string, string) {
+func (a *Agent) invalidToolArguments(call ToolCall, result string, duration time.Duration) (string, error) {
+	err := errors.New(result)
 	if a.trace != nil {
-		a.trace.ToolCall(call.Function.Name, nil, result, duration, fmt.Errorf("%s", result), apptrace.ToolExecution{CallStatus: "error"})
+		a.trace.ToolCall(call.Function.Name, nil, result, duration, err, apptrace.ToolExecution{CallStatus: "error"})
 	}
 	a.emitToolResult(call, result, duration, true)
-	return call.ID, result
+	return result, err
 }
 
 // runRegularToolCall parses, dispatches, and times one non-special tool call,
@@ -102,27 +105,26 @@ func (a *Agent) invalidToolArguments(call ToolCall, result string, duration time
 const maxToolEventPreviewRunes = 4 * 1024
 
 func (a *Agent) runRegularToolCall(ctx context.Context, toolCall ToolCall) (string, string) {
-	id, result, _ := a.runRegularToolCallWithImages(ctx, toolCall)
-	return id, result
+	return toolCall.ID, a.runRegularToolCallWithImages(ctx, toolCall).content
 }
 
 // runRegularToolCallWithImages is runRegularToolCall that also returns images
 // the tool attached (read_file on an image file). The caller shows them to the
 // model in a user message after the batch's tool results.
-func (a *Agent) runRegularToolCallWithImages(ctx context.Context, toolCall ToolCall) (string, string, []tools.ToolImage) {
+func (a *Agent) runRegularToolCallWithImages(ctx context.Context, toolCall ToolCall) toolResult {
 	ctx, images := tools.WithImageCapture(ctx)
-	id, result := a.runRegularToolCallInner(ctx, toolCall)
+	result, err := a.runRegularToolCallInner(ctx, toolCall)
 	if strings.HasPrefix(strings.TrimSpace(result), "Error:") {
-		return id, result, nil
+		return toolResult{content: result, err: err}
 	}
-	return id, result, images.Images()
+	return toolResult{content: result, images: images.Images(), err: err}
 }
 
-func (a *Agent) runRegularToolCallInner(ctx context.Context, toolCall ToolCall) (string, string) {
+func (a *Agent) runRegularToolCallInner(ctx context.Context, toolCall ToolCall) (string, error) {
 	if err := ctx.Err(); err != nil {
 		result := formatToolError(err, "")
 		a.emitToolResult(toolCall, result, 0, true)
-		return toolCall.ID, result
+		return result, err
 	}
 	toolStartedAt := time.Now()
 	parsedArguments, err := parseArguments(toolCall.Function.Arguments)
@@ -174,7 +176,7 @@ func (a *Agent) runRegularToolCallInner(ctx context.Context, toolCall ToolCall) 
 		if run != nil {
 			succeeded := toolErr == nil && !strings.HasPrefix(strings.TrimSpace(toolResult), "Error:")
 			run.observeBashResult(entry, bashStatus, succeeded)
-			if succeeded {
+			if succeeded && a.deliveryReviewEnabled {
 				run.recordDeliveryObservation(toolCall.Function.Name, arguments, toolResult, bashStatus, 4*a.contextConfig.MaxInputTokens)
 			}
 		}
@@ -201,7 +203,7 @@ func (a *Agent) runRegularToolCallInner(ctx context.Context, toolCall ToolCall) 
 			}
 		}
 	}
-	return toolCall.ID, toolResult
+	return toolResult, toolErr
 }
 
 const maxToolErrorOutputChars = 12 * 1024

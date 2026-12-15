@@ -93,6 +93,7 @@ func buildConversationService(ctx context.Context, getenv func(string) string, w
 		InvestigationRoundLimit:   runtime.InvestigationRoundLimit,
 		RunTraceEnabled:           runtime.RunTraceEnabled,
 		TaskToolEnabled:           runtime.TaskToolEnabled,
+		DeliveryReviewEnabled:     runtime.DeliveryReviewEnabled,
 		SessionOptions:            &runtime.SessionOptions,
 		Subagents:                 subagentManager,
 		MemoryStore:               runtime.Memory,

@@ -4,7 +4,7 @@ Personal defaults for every workspace. Repository instructions take precedence.
 
 ## Tools
 - The tools exposed in the current request are the source of truth for availability, capabilities, and parameters.
-- Locate code with glob and grep, then read the relevant parts with read_file. If a search finds nothing, change the pattern or the tool instead of repeating the call.
+- Read known paths directly with read_file. Use glob or grep to locate a file only if the path is unknown or missing. If a search finds nothing, change the pattern or the tool instead of repeating the call.
 - File and command output may be truncated. Narrow the read or command when needed; omitted output is not absent content.
 - Keep shell commands safe and reversible, and prefer the file tools over the shell for reading and editing files.
 

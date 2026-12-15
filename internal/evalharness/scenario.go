@@ -50,7 +50,12 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 	if live != nil {
 		rt := appruntime.Factory{Config: *live, WorkspaceRoot: root, MemoryDir: dir, Getenv: os.Getenv}.Build(ctx)
 		client, model, mem = injectFault(rt.Client, task), rt.Model, rt.Memory
-		opts = agent.Options{APIType: rt.APIType, Context: rt.Context, BashJobs: rt.BashJobs, InvestigationRoundLimit: rt.InvestigationRoundLimit, ToolDefinitions: rt.Catalog.Definitions(), Functions: rt.Catalog.Registry()}
+		opts = agent.Options{
+			APIType: rt.APIType, Context: rt.Context, BashJobs: rt.BashJobs,
+			InvestigationRoundLimit: rt.InvestigationRoundLimit,
+			DeliveryReviewEnabled:   rt.DeliveryReviewEnabled,
+			ToolDefinitions:         rt.Catalog.Definitions(), Functions: rt.Catalog.Registry(),
+		}
 	} else {
 		replay, err := script(task)
 		if err != nil {

@@ -136,12 +136,21 @@ func rejectedReviewResult(t *testing.T) (*Service, TurnResponse) {
 		{Content: "全部达标", Usage: agent.TokenUsage{PromptTokens: 8, CompletionTokens: 2, TotalTokens: 10}},
 		{Content: `{"checks":[{"id":1,"pass":false,"gap":"缺少证据"}]}`, Usage: agent.TokenUsage{PromptTokens: 18, CompletionTokens: 2, TotalTokens: 20}},
 	}}
-	svc := NewService(ServiceOptions{WorkspaceRoot: t.TempDir(), Client: c, SystemPrompt: "test", RunTraceEnabled: true})
+	svc := NewService(ServiceOptions{WorkspaceRoot: t.TempDir(), Client: c, SystemPrompt: "test", RunTraceEnabled: true, DeliveryReviewEnabled: true})
 	r, err := svc.HandleTurnWithOptions(context.Background(), TurnRequest{Message: "请逐项审核方案并说明依据"}, TurnOptions{MaxIterations: 1})
 	if err != nil || len(c.messages) != 2 || r.Outcome.Reason != "max_iterations" {
 		t.Fatalf("err=%v requests=%v outcome=%v", err, len(c.messages), r.Outcome)
 	}
 	return svc, r
+}
+
+func TestServiceDeliveryReviewDisabledByDefault(t *testing.T) {
+	client := &taskScriptClient{responses: []agent.AssistantMessage{{Content: "审核结果"}}}
+	svc := NewService(ServiceOptions{WorkspaceRoot: t.TempDir(), Client: client, SystemPrompt: "test"})
+	r, err := svc.HandleTurnWithOptions(t.Context(), TurnRequest{Message: "请逐项审核方案并说明依据"}, TurnOptions{MaxIterations: 1})
+	if err != nil || len(client.messages) != 1 || r.Reply != "审核结果" || r.Outcome.Status != turn.Completed || r.Outcome.Notice != "" {
+		t.Fatalf("err=%v requests=%d outcome=%+v reply=%q", err, len(client.messages), r.Outcome, r.Reply)
+	}
 }
 
 func TestRegressionRejectedHistory(t *testing.T) {
@@ -193,7 +202,7 @@ func TestRejectedDraftNotRestoredAcrossModes(t *testing.T) {
 					{Content: "中文标题\n\n第一段\n\n第二段"},
 					{Content: `{"checks":[{"id":1,"pass":true,"basis":"标题","source":"draft","evidence":"中文标题"},{"id":2,"pass":true,"basis":"段落","source":"draft","evidence":"第一段 第二段"}]}`},
 				}}
-				svc := NewService(ServiceOptions{Client: c, WorkspaceRoot: root, SessionOptions: &session.Options{TranscriptMode: mode}, SystemPrompt: "test", RunTraceEnabled: true})
+				svc := NewService(ServiceOptions{Client: c, WorkspaceRoot: root, SessionOptions: &session.Options{TranscriptMode: mode}, SystemPrompt: "test", RunTraceEnabled: true, DeliveryReviewEnabled: true})
 				maxIterations := 1
 				if repair {
 					maxIterations = 2
@@ -279,7 +288,7 @@ func TestReviewInterruptionAndUnavailabilityAfterReopen(t *testing.T) {
 				if interrupt {
 					client.cancel = cancel
 				}
-				svc := NewService(ServiceOptions{Client: client, WorkspaceRoot: root, SessionOptions: &session.Options{TranscriptMode: mode}, SystemPrompt: "test", RunTraceEnabled: true})
+				svc := NewService(ServiceOptions{Client: client, WorkspaceRoot: root, SessionOptions: &session.Options{TranscriptMode: mode}, SystemPrompt: "test", RunTraceEnabled: true, DeliveryReviewEnabled: true})
 				r, err := svc.HandleTurn(ctx, TurnRequest{Message: "请逐项审核并说明依据"})
 				if interrupt {
 					if !errors.Is(err, context.Canceled) || r.Outcome.Status != turn.Interrupted || r.Reply != "" {

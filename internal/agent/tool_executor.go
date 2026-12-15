@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 
 	"bqagent/internal/tools"
 	"bqagent/internal/turn"
@@ -11,9 +13,10 @@ import (
 // ToolExecutor schedules a batch, preserves provider order, and applies
 // loop protection to the same observed results used for model history.
 type ToolExecutor struct {
-	agent         *Agent
-	guard         *loopGuard
-	continuations *continuationGuard
+	agent              *Agent
+	guard              *loopGuard
+	continuations      *continuationGuard
+	missingFilePattern string // only set for a direct, single-file read
 }
 
 func (executor ToolExecutor) execute(ctx, explorationCtx context.Context, actualIterations int, updatedMessages []map[string]any, calls []ToolCall, recoveredToolCalls bool) iterationResult {
@@ -29,6 +32,7 @@ func (executor ToolExecutor) execute(ctx, explorationCtx context.Context, actual
 	guardAction := loopGuardAction{}
 	loopGuard.investigation.beginRound()
 	var batchImages []tools.ToolImage
+	var searchMissing bool
 	var parallel []toolResult
 	if !recoveredToolCalls && len(calls) > 1 && !a.hasSpecialToolCalls(calls) {
 		parallel = a.runReadBatch(explorationCtx, calls)
@@ -43,7 +47,8 @@ func (executor ToolExecutor) execute(ctx, explorationCtx context.Context, actual
 			item.content = "Error: skipped after loop protection stopped this batch"
 			a.emitToolResult(call, item.content, 0, true)
 		default:
-			_, item.content, item.images = a.runRegularToolCallWithImages(explorationCtx, call)
+			item = a.runRegularToolCallWithImages(explorationCtx, call)
+			searchMissing = executor.missingFilePattern != "" && errors.Is(item.err, fs.ErrNotExist)
 		}
 		batchImages = append(batchImages, item.images...)
 		continuations.observe(call, item.content)
@@ -85,5 +90,10 @@ func (executor ToolExecutor) execute(ctx, explorationCtx context.Context, actual
 	}
 	a.writeStageProgress(fmt.Sprintf("Completed analysis iteration %d", actualIterations))
 
+	if searchMissing && explorationCtx.Err() == nil {
+		pattern := executor.missingFilePattern
+		executor.missingFilePattern = ""
+		return executor.initialTool(ctx, explorationCtx, updatedMessages, "glob", "pattern", pattern)
+	}
 	return nextIteration(updatedMessages)
 }

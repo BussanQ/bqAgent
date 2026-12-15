@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -54,6 +55,23 @@ func TestFileFailureResetsOnlyForChangedArtifact(t *testing.T) {
 	}
 	if !errors.Is(checkOutputFile(t.Context(), root, "result.json"), errOutputCheckLimit) {
 		t.Fatal("detector capacity was treated as invalid content")
+	}
+}
+
+func TestDeliveryReviewDisabledReportsFileCheckLimit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "large.json")
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, (32<<20)+1); err != nil {
+		t.Fatal(err)
+	}
+	client := &stubClient{responses: []AssistantMessage{{Content: "Done."}}}
+	app := NewWithOptions(client, "test", Options{WorkspaceRoot: root})
+	result, err := app.RunTurn(t.Context(), []map[string]any{{"role": "user", "content": "Write large.json."}}, 1)
+	if err != nil || result.Outcome.Reason != "output_check_limit" || !strings.Contains(result.Outcome.Notice, "large.json") || len(client.options) != 1 {
+		t.Fatalf("outcome=%+v requests=%d err=%v", result.Outcome, len(client.options), err)
 	}
 }
 

@@ -21,6 +21,7 @@ var defaultFiles embed.FS
 // edited by the user, so it is upgraded to the current default.
 var retiredDefaults = map[string][]string{
 	agentDocFileName: {
+		"98c7676015f6b19a074170903f80ab121bd9e3908753cd4c7d564135e1c78d6e",
 		"3e761621c9c84fa2864e335a56b3e20d0513f9755e6488891a18f6128d68dfb2",
 		"4032b4a0ec5a2f60944a18483fb2879c34fd0afd40cc18621c54e6dcc513cd14",
 		"4b4a8d81c7e1da0f3bf54ce02e5cf4b3699c38f6dcf45ece7839c5bc615ee4ab",

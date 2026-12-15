@@ -491,7 +491,7 @@ func TestQueuedDuringReviewRecordsOnlyOneDelivery(t *testing.T) {
 			onChunk(`{"checks":[{"id":1,"pass":true,"basis":"有标题","source":"draft","evidence":"标题"},{"id":2,"pass":true,"basis":"两段","source":"draft","evidence":"甲 乙"}]}`)
 			return AssistantMessage{}, nil
 		}}
-		result, err := NewWithOptions(client, "test", Options{Recorder: rec}).RunTurn(turn.WithInputQueue(t.Context(), q), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 4)
+		result, err := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Recorder: rec}).RunTurn(turn.WithInputQueue(t.Context(), q), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 4)
 		if err != nil || !queued || result.Reply != "新标题\n甲\n乙" {
 			t.Fatal(kind, result, err)
 		}
@@ -528,7 +528,7 @@ func TestSteeringDiscardsRejectedReviewTail(t *testing.T) {
 		}
 		return AssistantMessage{}, nil
 	}}
-	app := NewWithOptions(client, "test", Options{Recorder: rec})
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Recorder: rec})
 	result, err := app.RunTurn(turn.WithInputQueue(t.Context(), q), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 4)
 	if err != nil || len(client.messages) != 2 || result.Reply != "新标题\n甲\n乙" {
 		t.Fatal(err, result, client.messages)

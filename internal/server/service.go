@@ -45,6 +45,7 @@ type ServiceOptions struct {
 	InvestigationRoundLimit   int
 	RunTraceEnabled           bool
 	TaskToolEnabled           bool
+	DeliveryReviewEnabled     bool
 	SessionOptions            *session.Options
 	Subagents                 *subagent.Manager
 	MemoryStore               *appmemory.Store
@@ -97,6 +98,7 @@ type ConversationService struct {
 	activeTurns               *activeTurnRegistry
 	webTurns                  *webTurnRegistry
 	taskToolEnabled           bool
+	deliveryReviewEnabled     bool
 }
 
 func NewService(options ServiceOptions) *Service { return NewConversationService(options) }
@@ -159,6 +161,7 @@ func NewConversationService(options ServiceOptions) *ConversationService {
 		activeTurns:               newActiveTurnRegistry(),
 		webTurns:                  &webTurnRegistry{},
 		taskToolEnabled:           options.TaskToolEnabled,
+		deliveryReviewEnabled:     options.DeliveryReviewEnabled,
 	}
 	service.llm.Store(service.llmConfiguration)
 	if options.RunTraceEnabled {

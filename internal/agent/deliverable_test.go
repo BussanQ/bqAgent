@@ -63,7 +63,7 @@ func TestTurnChecksRequestedMusicXMLBeforeCompletion(t *testing.T) {
 		call("valid", `<score-partwise><part id="P1"><measure number="1"><note><rest/></note></measure></part></score-partwise>`), {Content: "Done: score.musicxml."},
 		{Content: `{"checks":[{"id":1,"pass":true,"basis":"The saved score includes the transcribed rest.","evidence":"<note><rest/></note>"}]}`},
 	}}
-	app := NewWithOptions(client, "test", Options{WorkspaceRoot: workspace, Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
+	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, WorkspaceRoot: workspace, Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
 		"write_file": func(_ context.Context, args map[string]any) (string, error) {
 			return "saved", os.WriteFile(path, []byte(args["content"].(string)), 0600)
 		},

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 910" width="100%" role="img" aria-labelledby="title desc">
   <title id="title">bqAgent 项目架构总览</title>
-  <desc id="desc">所有对话入口通过 ConversationService 和 TurnExecutor 执行。SessionManager 持有会话写锁。内置模型、外部 Agent 和快捷命令共用 TurnFinalizer。内置循环包含上下文预算、模型调用、工具调度与交付复核。</desc>
+  <desc id="desc">常规请求由 ConversationService 交给 TurnExecutor。SessionManager 取得会话写锁后，内置路径通过 AgentRunner 进入 AgentLoop，群聊可由内置模型协调或由成员直答。内置模型、外部 Agent 和命令共用 TurnFinalizer。内置循环单独检查交付文件，模型复核默认关闭。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M1 1 9 5 1 9" fill="none" stroke="#53697b" stroke-width="1.5" stroke-linejoin="round"/>
@@ -28,11 +28,11 @@
   <text class="phase" x="32" y="166">01　执行前</text>
   <rect class="control" x="238" y="141" width="484" height="58" rx="11"/>
   <text class="name" x="480" y="165">ConversationService</text>
-  <text class="note" x="480" y="184">配置快照 · 输入队列 · 取消注册 · /stop 直接处理</text>
+  <text class="note" x="480" y="184">配置快照 · 输入队列 · 注册取消操作 · /stop 直接处理</text>
   <path class="edge" d="M480 199V222"/>
   <rect class="control" x="238" y="223" width="484" height="58" rx="11"/>
   <text class="name" x="480" y="247">TurnExecutor</text>
-  <text class="note" x="480" y="266">准备会话 · 选择执行路径 · 统一收尾</text>
+  <text class="note" x="480" y="266">打开会话后分派命令、内置请求、外部请求与群聊</text>
   <path class="edge" d="M480 281V304"/>
   <rect class="control" x="238" y="305" width="484" height="58" rx="11"/>
   <text class="name" x="480" y="329">SessionManager</text>
@@ -47,21 +47,23 @@
   <text class="note" x="133" y="478">记忆 · 子任务 · 路由切换</text>
   <text class="note" x="133" y="498">设置与历史一致性</text>
   <rect class="execution" x="259" y="401" width="442" height="212" rx="12"/>
-  <text class="name" x="480" y="429">AgentLoop</text>
-  <rect class="unit" x="274" y="446" width="138" height="61" rx="7"/>
-  <text x="343" y="471">ContextManager</text>
-  <text class="note" x="343" y="492">预算 · 压缩</text>
-  <rect class="unit" x="420" y="446" width="117" height="61" rx="7"/>
-  <text x="478" y="471">Provider</text>
-  <text class="note" x="478" y="492">调用 · 计量</text>
-  <rect class="unit" x="545" y="446" width="141" height="61" rx="7"/>
-  <text x="615" y="471">ToolExecutor</text>
-  <text class="note" x="615" y="492">只读并行 · 变更串行</text>
-  <path class="edge" d="M480 507V529"/>
-  <rect class="unit" x="306" y="530" width="348" height="65" rx="8"/>
-  <text class="name" x="480" y="556">DeliveryReview</text>
-  <text class="note" x="480" y="578">校验交付证据 · 在剩余预算内继续或结束</text>
-  <path class="edge" d="M654 563H678V509"/>
+  <text class="name" x="480" y="429">AgentRunner → AgentLoop</text>
+  <text class="note" x="480" y="449">内置单聊与群聊协调 · 首轮直接回答运行时查询或预读指定文件</text>
+  <rect class="unit" x="274" y="462" width="138" height="61" rx="7"/>
+  <text x="343" y="487">ContextManager</text>
+  <text class="note" x="343" y="508">预算 · 压缩</text>
+  <rect class="unit" x="420" y="462" width="117" height="61" rx="7"/>
+  <text x="478" y="487">Provider</text>
+  <text class="note" x="478" y="508">调用 · 计量</text>
+  <rect class="unit" x="545" y="462" width="141" height="61" rx="7"/>
+  <text x="615" y="487">ToolExecutor</text>
+  <text class="note" x="615" y="508">只读并行 · 变更串行</text>
+  <rect class="unit" x="274" y="534" width="138" height="63" rx="7"/>
+  <text x="343" y="560">loopGuard</text>
+  <text class="note" x="343" y="581">重复检测 · 收敛提示</text>
+  <rect class="unit" x="420" y="534" width="266" height="63" rx="7"/>
+  <text x="553" y="560">DeliveryReview</text>
+  <text class="note" x="553" y="581">交付文件检查 · 模型复核默认关闭</text>
   <rect class="entry" x="722" y="401" width="210" height="115" rx="12"/>
   <text class="name" x="827" y="430">ExternalAgentBroker</text>
   <text x="827" y="456">外部单聊 · 群聊成员</text>
@@ -69,16 +71,16 @@
   <text class="note" x="827" y="498">原生会话 · 活动时间线</text>
   <path class="edge" d="M133 516V639H298V660"/>
   <path class="edge" d="M827 516V639H662V660"/>
-  <path class="edge" d="M480 595V660"/>
+  <path class="edge" d="M480 613V660"/>
   <text class="phase" x="32" y="690">03　执行后</text>
   <rect class="final" x="211" y="661" width="538" height="61" rx="11"/>
   <text class="name" x="480" y="686">TurnFinalizer</text>
-  <text class="note" x="480" y="707">保存工作上下文与回合状态 · 结束 Trace · 发布最终答复 · 释放写锁</text>
+  <text class="note" x="480" y="707">保存上下文与回合状态 · 结束已启用的 Trace · 发布内置最终答复</text>
   <path class="edge" d="M480 722V744"/>
   <rect class="final" x="76" y="745" width="808" height="60" rx="11"/>
   <text class="name" x="215" y="769">Session</text>
   <text class="note" x="215" y="790">compact / full · 任务与检查点</text>
-  <text class="name" x="480" y="769">Trace</text>
+  <text class="name" x="480" y="769">Trace（可选）</text>
   <text class="note" x="480" y="790">模型用途 · 工具记录 · 结果</text>
   <text class="name" x="745" y="769">Events</text>
   <text class="note" x="745" y="790">消息快照 · 进度 · 渠道投递</text>

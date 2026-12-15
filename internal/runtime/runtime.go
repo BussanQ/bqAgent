@@ -53,6 +53,7 @@ type Runtime struct {
 	InvestigationRoundLimit int
 	RunTraceEnabled         bool
 	TaskToolEnabled         bool
+	DeliveryReviewEnabled   bool
 	SessionOptions          session.Options
 	WorkspaceRoot           string
 	Context                 agent.ContextConfig
@@ -84,7 +85,7 @@ func (factory Factory) build(ctx context.Context, background bool) Runtime {
 	if factory.Config.ContextManagementEnabled {
 		contextConfig += fmt.Sprintf(" max_input_tokens=%d compression_trigger_percent=%d target_input_tokens=%d summarization=%t", factory.Config.ContextMaxInputTokens, factory.Config.ContextCompressionTriggerPercent, factory.Config.ContextTargetInputTokens, factory.Config.ContextSummarizationEnabled)
 	}
-	factory.logf("[Runtime] api_type=%s model=%s provider=%s workspace=%s max_iterations=%d investigation_round_limit=%d task_tool=%t run_trace=%t %s\n", apiType, model, firstNonEmpty(factory.Config.ProviderID, "env"), factory.WorkspaceRoot, factory.Config.MaxIterations, max(factory.Config.InvestigationRoundLimit, 0), factory.Config.TaskToolEnabled, factory.Config.RunTraceEnabled, contextConfig)
+	factory.logf("[Runtime] api_type=%s model=%s provider=%s workspace=%s max_iterations=%d investigation_round_limit=%d task_tool=%t run_trace=%t delivery_review=%t %s\n", apiType, model, firstNonEmpty(factory.Config.ProviderID, "env"), factory.WorkspaceRoot, factory.Config.MaxIterations, max(factory.Config.InvestigationRoundLimit, 0), factory.Config.TaskToolEnabled, factory.Config.RunTraceEnabled, factory.Config.DeliveryReviewEnabled, contextConfig)
 
 	var mcpDefinitions []tools.Definition
 	var mcpFunctions map[string]tools.Function
@@ -127,6 +128,7 @@ func (factory Factory) build(ctx context.Context, background bool) Runtime {
 		InvestigationRoundLimit: factory.Config.InvestigationRoundLimit,
 		RunTraceEnabled:         factory.Config.RunTraceEnabled,
 		TaskToolEnabled:         factory.Config.TaskToolEnabled,
+		DeliveryReviewEnabled:   factory.Config.DeliveryReviewEnabled,
 		SessionOptions: session.Options{
 			TranscriptMode: factory.Config.SessionTranscriptMode,
 			OutputMaxBytes: factory.Config.SessionOutputMaxBytes,

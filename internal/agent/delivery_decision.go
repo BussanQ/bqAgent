@@ -96,10 +96,13 @@ func (review *DeliveryReview) consider(ctx, explorationCtx context.Context, loop
 		if state != nil {
 			state.finalItem = itemID
 			if reviewErr != nil {
-				// The reviewer failed, not the user's task. Keep the
-				// original reply and flag the missing verification.
-				state.outcome.Reason = "delivery_review_unavailable"
-				state.outcome.Notice = "自动交付复核未完成（" + reviewErr.Error() + "），结果未经复核。"
+				if errors.Is(reviewErr, errOutputCheckLimit) {
+					state.outcome.Reason = "output_check_limit"
+					state.outcome.Notice = "交付文件超出格式检查上限，未验证文件格式（" + reviewErr.Error() + "）。"
+				} else {
+					state.outcome.Reason = "delivery_review_unavailable"
+					state.outcome.Notice = "自动交付复核未完成（" + reviewErr.Error() + "），结果未经复核。"
+				}
 				a.writeProgress(state.outcome.Notice)
 			}
 		}

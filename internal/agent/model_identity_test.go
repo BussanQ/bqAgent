@@ -47,7 +47,7 @@ func TestRunConversationReplacesSystemMessageWithCurrentModelIdentity(t *testing
 
 	_, err := app.RunConversation(context.Background(), []map[string]any{
 		{"role": "system", "content": "stale prompt"},
-		{"role": "user", "content": "which model?"},
+		{"role": "user", "content": "which model and why?"},
 	}, 1)
 	if err != nil {
 		t.Fatalf("RunConversation returned error: %v", err)

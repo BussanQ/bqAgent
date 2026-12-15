@@ -10,7 +10,7 @@
 
 ## 它现在能做什么
 
-bqagent 的核心仍然很简单：
+内置 Agent 通常按以下步骤处理任务。确定性查询、文件预读和交付检查的分支见[核心架构与主循环](#一轮请求如何执行)。
 
 1. 通过 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 接口发送消息
 2. 让模型选择工具
@@ -266,6 +266,7 @@ Responses 默认请求最多 3 次内置工具调用和 4096 个输出 token。�
 | `SESSION_OUTPUT_MAX_BYTES` | `1048576` | 每个 `output.log` 保留的尾部大小；`0` 禁用裁剪。 |
 | `RUN_TRACE_ENABLED` | `false` | 保存 `.agent/runs/<run-id>/` Trace 并启用运行反馈接口。 |
 | `ENABLE_TASK_TOOL` | `false` | 启用 `task_update` / `task_scope` 持久化任务记录、任务提示、会话恢复与 TUI/WebUI 任务进度；关闭时不暴露这些工具、不注入已保存任务、不读写 `task.json`（已有文件原样保留）。 |
+| `ENABLE_DELIVERY_REVIEW` | `false` | 默认关闭交付前的模型复核。设为 `true` 后按需调用复核模型，文件检查独立生效。 |
 
 Bash 命令在 Linux/macOS 上使用独立进程组，在 Windows 上使用 Job Object 管理 Shell 及其子孙进程。Windows 命令先挂起启动，加入 Job Object 后才执行；加入失败则终止命令并报错。`bash_kill`、取消、最大运行时限和 turn 结束都会回收受管进程；Shell 正常退出后也会清理残留后代。Windows 清理会等待 Job Object 内的进程退出，最多等待 5 秒，并使用关闭 Job 句柄时终止进程作为兜底。
 
@@ -564,6 +565,8 @@ system prompt 按以下顺序装配，前面的部分不随会话变化，可被
 - 非法 JSON 参数、读写失败等通常作为 `tool` 错误消息返回模型，允许修正。重复无效参数、无进展调用或连续失败可能触发循环保护、阶段总结或预算停止。
 - 会话记录写入失败会终止本轮。收到取消后，尚未执行的调用按原顺序补齐取消结果，已开始的调用会收到取消信号。已完成的文件修改不会自动回滚。
 - 只有整批均可并行读取时才使用最多 8 个工作协程，按调用顺序回传结果。Bash 根据命令分类。写操作、任务更新、记忆工具、MCP 和未知扩展默认串行。
+- 内置 Agent 对“当前目录”“当前模型”“当前时间”等可识别的独立问题直接返回运行时信息，无需调用模型或工具。当前目录指工具使用的工作区根目录，时间采用运行进程所在时区。
+- 对“读取 go.mod”这类明确的单文件请求，内置 Agent 在首次调用模型前先执行 `read_file`。仅当路径不存在且 `glob` 可用时才自动按文件名搜索。权限拒绝和越界访问不会触发自动搜索。
 - 相对路径的 `read_file` / `write_file` 会按 workspace root 解析
 - `bash` 也会在 workspace root 下运行
 - `--server` 和交互 TUI 现在共用同一套内置本地工具，包括 shell、文件、网页搜索和 memory 工具
@@ -602,13 +605,74 @@ aliases:
 
 [项目架构图](./bqAgent_项目架构总览.html)展示了单次 CLI、后台任务、TUI、WebUI、HTTP、ACP 和消息渠道共用的调用链。各入口保留自己的流式展示、超时、阶段预算和投递策略。评测也通过同一个服务提交请求，并单独注入评测工具和模型。
 
+### 核心架构
+
+```mermaid
+flowchart TD
+    Entry["CLI · TUI · WebUI · HTTP · ACP · Channels"] --> Service["ConversationService"]
+    Service --> Executor["TurnExecutor"]
+    Executor --> Session["SessionManager"]
+    Session --> Route{"回合路由"}
+    Route -->|内置| Runner["AgentRunner"]
+    Runner --> Loop["AgentLoop"]
+    Route -->|外部| Broker["ExternalAgentBroker"]
+    Route -->|群聊| Group["群聊分派"]
+    Group -->|成员应答| Broker
+    Group -->|需要协调| Runner
+    Route -->|命令| Cmd["控制与快捷命令"]
+    Loop --> Final["TurnFinalizer"]
+    Broker --> Final
+    Cmd --> Final
+    Final --> Result["Session · Trace · Events"]
+    classDef primary fill:#e3f2ff,stroke:#4282bb,color:#123757
+    classDef terminal fill:#e5f6ee,stroke:#41906c,color:#163e2d
+    class Runner,Loop primary
+    class Final terminal
+```
+
 | 阶段 | 主要代码 | 关键行为 |
 | --- | --- | --- |
 | 执行前 | [ConversationService](../internal/server/conversation_service.go) · [SessionManager](../internal/server/session_manager.go) | 固定本轮模型配置，注册可取消的请求，等待进程内队列并取得跨进程写锁。根据锁内重读的会话恢复模型、模式、提示词和历史，Ask 同时过滤工具定义和执行函数。 |
 | 执行中 | [TurnExecutor](../internal/server/turn_executor.go) · [AgentLoop](../internal/agent/loop.go) · [ExternalAgentBroker](../internal/extagent/broker_turn.go) | 按命令、内置模型、外部 Agent 或群聊分派。内置循环由 ContextManager 计算请求预算，Provider 统一模型调用并按用途计量，ToolExecutor 按原顺序回填工具结果。DeliveryReview 校验交付，必要时在预算内继续执行。 |
 | 执行后 | [TurnFinalizer](../internal/server/turn_finalizer.go) · [会话写入](../internal/runtime/session_commit.go) | 复用内置循环管理的工作上下文，对快捷回复和外部历史单独限制长度。保存回合状态，结束已启用的 Trace，再发布内置最终答复事件，最后释放写锁。 |
 
-会话任务可以跨多个回合。`completed` 表示本轮结束，任务进度由 `task_update` 独立记录。外部 Agent 保留自己的活动时间线，群聊成员直答保留成员消息，渠道重发复用已保存的回复。`/stop` 在队列外取消正在运行的进程组。启用 Trace 时，`/ask`、`/run`、`/model`、`/fast` 和 `/feedback` 各自记录执行结果，同时保留上一条可评价的运行 ID。
+图中展示常规回合。`/stop` 由服务在队列外处理。[群聊](../internal/server/turn_group.go)可由指定成员直接回答，也可由内置 Agent 协调。只有内置路径通过 [AgentRunner](../internal/runtime/agent_runner.go) 进入主循环。外部单聊和群聊成员直答跳过内置循环及其交付复核。
+
+`completed` 表示本轮结束，跨回合任务的进度由 `task_update` 独立记录。外部 Agent 保留自己的活动时间线，群聊成员直答保留成员消息，渠道重发复用已保存的回复。启用 Trace 后，`/ask`、`/run`、`/model`、`/fast` 和 `/feedback` 各自记录执行结果，同时保留上一条可评价的运行 ID。
+
+### 内置 Agent 主循环
+
+```mermaid
+flowchart TD
+    Turn["RunTurn"] --> Guard{"取消或预算耗尽？"}
+    Guard -->|是| Stop["中断或结束本轮"]
+    Guard -->|否| Input["合并指令与后台结果"]
+    Input --> First{"首轮命中快捷路径？"}
+    First -->|运行时查询| Direct["直接读取运行时信息"]
+    First -->|已知单个路径| Read["read_file"]
+    Read -->|文件不存在且有 glob| Search["glob"]
+    Read -->|其他结果| Context["ContextManager"]
+    Search --> Context
+    First -->|否| Context
+    Context --> Model["Provider · 主模型"]
+    Model --> Response{"模型响应"}
+    Response -->|工具调用| Tools["ToolExecutor"]
+    Tools --> Guard
+    Response -->|工具参数截断| Retry["追加恢复提示"]
+    Retry --> Guard
+    Direct --> Decide["DeliveryReview"]
+    Response -->|无工具调用| Decide
+    Decide -->|继续或修正| Guard
+    Decide -->|可交付| Done["返回 TurnFinalizer"]
+    classDef primary fill:#e3f2ff,stroke:#4282bb,color:#123757
+    classDef terminal fill:#e5f6ee,stroke:#41906c,color:#163e2d
+    class Context,Model,Tools primary
+    class Direct,Done terminal
+```
+
+- **[首轮分流](../internal/agent/direct_query.go)** 匹配“当前目录”等独立问题时直接生成候选答案，不请求主模型。明确要求读取单个已知文件且工具可用时，先执行 `read_file`。只有文件不存在且 `glob` 可用时才自动搜索同名文件。读取和搜索结果都在本次迭代交给主模型。
+- **[ToolExecutor](../internal/agent/tool_executor.go)** 可并行执行独立只读调用，按请求顺序写回结果。变更操作串行执行。循环保护可提示模型收敛或提前结束。工具参数截断最多恢复 3 次，空答复最多恢复 2 次。
+- **[DeliveryReview](../internal/agent/delivery_decision.go)** 在主循环内判断是否继续。后台任务未结束、输出未完成或收到追加指令时，在预算内继续处理。交付前若还有可接收的后续输入，候选答复会转为中间消息。详见[任务与交付复核](#任务与交付复核)。
 
 ## 会话与后台模式
 
@@ -696,9 +760,38 @@ WebUI 输入区的 “+” 按钮支持上传浏览器本地文件，或引用�
 
 启用 `ENABLE_TASK_TOOL=true` 后，内置 Run 模式和单次 CLI 可用 `task_update` 保存目标、验收项、剩余工作和验证证据。恢复时会话注入当前任务快照。`task_scope` 可将独立问题限定在本轮，保留原任务。Ask 使用只读工具，不续做编程任务。进度记录与本轮结果分开保存，记录失败本身不会将任务判为受阻。`blocked` 和 `awaiting_input` 表示实际阻碍或待用户输入，错误、中断和预算限制优先。详见 [TUI](TUI.md)。
 
-运行时可在发布前检查明确要求的交付文件，并对候选答案发起模型复核。Ask 不要求生成文件。文件检查覆盖常规非空文件，并对 JSON、XML、MusicXML、CSV 做格式检查。格式检查上限为 32 MiB，超限或复核不可用时会提示未完成核验。相同文件错误且内容无变化、连续复核失败各有重试上限，默认 3 次，耗尽时返回 `budget_limited`。被否决的候选不会成为历史答案，full 可在 `bqagent_candidate` 审计记录中保留草稿。内部复核意见仅用于本轮修正，不写入会话或 Trace。
+```mermaid
+flowchart TD
+    Draft["候选答案"] --> Files{"交付文件检查"}
+    Files -->|文件缺失或无效| Repair["反馈给主循环"]
+    Files -->|超过格式检查上限| Warn["保留答案并提示未核验"]
+    Files -->|通过或无需检查| Enabled{"已启用模型复核？"}
+    Enabled -->|默认关闭| Ready["交付前检查队列"]
+    Enabled -->|开启| Policy{"需要模型复核？"}
+    Policy -->|否| Ready
+    Policy -->|是| Review["筛选证据并复核"]
+    Review -->|通过| Ready
+    Review -->|不可用| Warn
+    Warn --> Ready
+    Review -->|未通过| Repair
+    Repair -->|仍有预算| Next["下一次迭代"]
+    Repair -->|达到上限| Limit["budget_limited"]
+    classDef primary fill:#e3f2ff,stroke:#4282bb,color:#123757
+    classDef terminal fill:#e5f6ee,stroke:#41906c,color:#163e2d
+    class Enabled,Policy,Review primary
+    class Ready terminal
+```
 
-交付复核单独请求 `low` 推理档位，主任务和修正轮沿用原设置。复核保留用户请求、后续修正、任务目标、验收项和候选答案。运行时按交付路径、验证命令和文本相关性筛选工具证据，最多提交 24 KiB，并受剩余上下文预算限制。长输出只提交原文片段。每个通过项的 `evidence` 可以包含多条引用，每条都必须在所声明来源的单条记录中连续匹配，解释放在 `basis`。旧版单字符串引用仍然有效。
+运行时在发布前检查明确要求的交付文件，这项检查独立于模型复核。Ask 不要求生成文件。文件检查覆盖常规非空文件，并对 JSON、XML、MusicXML、CSV 做格式检查。格式检查上限为 32 MiB，超限或复核不可用时会提示未完成核验。相同文件错误且内容无变化、连续复核失败各有重试上限，默认 3 次，耗尽时返回 `budget_limited`。被否决的候选不会成为历史答案，full 可在 `bqagent_candidate` 审计记录中保留草稿。内部复核意见仅用于本轮修正，不写入会话或 Trace。
+
+内置 Agent 默认关闭模型复核，不额外收集复核证据。启动前设置 `ENABLE_DELIVERY_REVIEW=true` 后，Agent 才会按需调用复核模型。主任务和修正轮沿用原推理档位。
+
+- 普通问答和单文件读取通常直接结束。单纯要求创建一个指定路径的文件时，文件检查通过且磁盘内容与本轮 `write_file` 成功写入的内容一致，才跳过语义复核。有内容约束、后续修正或多个输出时仍复核。
+- 仅由任务进度记录产生的验收项可由本地验证处理。只读解释或直接读取需无变更。简单代码任务需已完成、至多两项验收条件、仅一次成功的文件修改，并有真实且仍有效的测试、构建或静态检查记录。
+- 明确要求复核、逐项验收、多项要求，以及本轮 `edit_file` 修改多个不同文件，通常使用 `low`。识别到明确的深入复核或生产部署等高影响操作时使用 `medium`。这些规则依赖请求措辞和工具记录。
+- 同一目标下，若被退回的草稿、要求和选中的证据完全相同，复用上次的缺项反馈，仍计入重试上限。输入变化后重新判断。
+
+复核保留用户请求、后续修正、任务目标、验收项和候选答案。运行时按交付路径、验证命令和文本相关性筛选工具证据，最多提交 24 KiB，并受剩余上下文预算限制。长输出只提交原文片段。每个通过项的 `evidence` 可以包含多条引用，每条都必须在所声明来源的单条记录中连续匹配，解释放在 `basis`。旧版单字符串引用仍然有效。
 
 ## RunTrace、评估与反馈
 

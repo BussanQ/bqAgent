@@ -11,11 +11,14 @@ import (
 // This scope lives for one objective, including steering and context
 // compaction. Authorization and verification freshness use the separate ledger.
 type deliveryScope struct {
-	previous  []string
-	hasTask   bool
-	work      []deliveryObservation
-	workBytes int
-	omitted   bool
+	// Only rejections are reusable, and only within this objective.
+	rejectedInput [32]byte
+	feedback      string
+	previous      []string
+	hasTask       bool
+	work          []deliveryObservation
+	workBytes     int
+	omitted       bool
 }
 
 // Only result and saved content can substantiate a claim. Arguments such as a

@@ -6,7 +6,7 @@ This is a small Go agent for local workflows. It preserves a minimal execution l
 
 ## What it can do
 
-bqagent keeps its core intentionally simple:
+The built-in agent usually follows these steps. See [how a turn runs](#how-a-turn-runs) for runtime queries, file reads, and delivery checks.
 
 1. Send messages through OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages
 2. Let the model choose tools
@@ -262,6 +262,7 @@ CLI, TUI, and WebUI persist the built-in agent's returned working history unchan
 | `SESSION_OUTPUT_MAX_BYTES` | `1048576` | Retained tail of each `output.log`; `0` disables trimming. |
 | `RUN_TRACE_ENABLED` | `false` | Persists `.agent/runs/<run-id>/` traces and enables run feedback APIs. |
 | `ENABLE_TASK_TOOL` | `false` | Enables the `task_update` / `task_scope` persistent task record, task prompts, session restore and TUI/WebUI task progress. When off, these tools are not exposed, saved tasks are not injected, `task.json` is neither read nor written (existing files are left untouched). |
+| `ENABLE_DELIVERY_REVIEW` | `false` | Enables on-demand model review before delivery. File checks run independently. |
 
 Bash commands use a separate process group on Linux/macOS and a Job Object to manage the shell and its descendants on Windows. Windows commands start suspended and only execute after joining the Job Object; failed assignment terminates the command and returns an error. `bash_kill`, cancellation, the maximum runtime, and turn completion reclaim managed processes; normal shell exit also cleans up surviving descendants. Windows cleanup waits up to 5 seconds for the Job Object's processes to exit, with kill-on-close as a fallback when its handle is closed.
 
@@ -505,6 +506,8 @@ Behavior notes:
 - Malformed JSON arguments and ordinary file errors usually return a `tool` error for the model to correct. Repeated failures or lack of progress can trigger a loop guard, stage summary or budget stop.
 - Transcript write errors end the turn. Cancellation skips pending calls and pairs them with ordered cancellation results. Started tools receive the cancellation signal. Completed edits remain on disk.
 - Read-only batches use up to eight workers and return results in call order. Bash depends on command classification. Mutations, task updates, memory, MCP and unknown extensions default to serial execution.
+- The built-in agent answers recognized standalone questions about the working directory, model or current time directly from the runtime, without a model or tool call. The working directory is the workspace root used by tools. Time uses the runtime process's time zone.
+- For explicit single-file requests such as “read go.mod”, the built-in agent runs `read_file` before the first model call. It automatically searches by filename only if the path is missing and `glob` is available. Access denials and paths outside the workspace do not trigger that fallback.
 - relative `read_file` / `write_file` paths are resolved from the workspace root
 - `bash` also runs from the workspace root
 - `--server` and the interactive TUI now share the same built-in local tool set, including shell, file, web search, and memory tools
@@ -543,13 +546,74 @@ The discovery prompt does not include the skill body or aliases. The model first
 
 The CLI, background worker, TUI, WebUI, HTTP API, ACP, and messaging channels share one [turn pipeline](../bqAgent_项目架构总览.html). Each transport controls presentation, timeouts, stage limits, and delivery retries. The evaluation harness supplies its own model and tool set to the same service.
 
+### Core architecture
+
+```mermaid
+flowchart TD
+    Entry["CLI · TUI · WebUI · HTTP · ACP · Channels"] --> Service["ConversationService"]
+    Service --> Executor["TurnExecutor"]
+    Executor --> Session["SessionManager"]
+    Session --> Route{"Route turn"}
+    Route -->|Built-in| Runner["AgentRunner"]
+    Runner --> Loop["AgentLoop"]
+    Route -->|External| Broker["ExternalAgentBroker"]
+    Route -->|Group| Group["Group routing"]
+    Group -->|Participants| Broker
+    Group -->|Coordinator| Runner
+    Route -->|Command| Cmd["Control and shortcut commands"]
+    Loop --> Final["TurnFinalizer"]
+    Broker --> Final
+    Cmd --> Final
+    Final --> Result["Session · Trace · Events"]
+    classDef primary fill:#e3f2ff,stroke:#4282bb,color:#123757
+    classDef terminal fill:#e5f6ee,stroke:#41906c,color:#163e2d
+    class Runner,Loop primary
+    class Final terminal
+```
+
 | Stage | Main components | Responsibilities |
 | --- | --- | --- |
 | Before execution | [ConversationService](../../internal/server/conversation_service.go) and [SessionManager](../../internal/server/session_manager.go) | Pin model configuration, register cancellation, wait for the local queue, and take a cross-process writer lock. Reload the session before resolving the model, permissions, prompt, and history. Ask filters both tool definitions and callable functions. |
 | Execution | [TurnExecutor](../../internal/server/turn_executor.go), [AgentLoop](../../internal/agent/loop.go), and [ExternalAgentBroker](../../internal/extagent/broker_turn.go) | Route commands, built-in work, external agents, and groups. ContextManager budgets the request. Provider accounts for model calls by purpose. ToolExecutor returns results in request order. DeliveryReview can request more work within the remaining budget. |
 | Finalization | [TurnFinalizer](../../internal/server/turn_finalizer.go) and [session persistence](../../internal/runtime/session_commit.go) | Preserve the loop’s managed history and separately bound shortcut and external history. Persist the turn outcome, finish any active trace, publish the built-in final answer event, and release the writer lock. |
 
-A task can span multiple turns. `completed` applies to the turn. `task_update` tracks task progress independently. External agents keep their native timelines and group replies retain their speakers. Channels can retry delivery using a saved reply. `/stop` bypasses the queue to cancel the running process group. When tracing is enabled, `/ask`, `/run`, `/model`, `/fast`, and `/feedback` receive their own traces and preserve the previous feedback target.
+The diagram follows a regular turn. The service handles `/stop` outside the queue. [Group routing](../../internal/server/turn_group.go) supports direct participant replies and built-in coordination. Only the built-in path enters the loop through [AgentRunner](../../internal/runtime/agent_runner.go). External chats and direct participant replies skip the built-in loop and its delivery review.
+
+`completed` applies to the turn. `task_update` tracks task progress across turns. External agents keep their native timelines and group replies retain their speakers. Channels can retry delivery using a saved reply. When tracing is enabled, `/ask`, `/run`, `/model`, `/fast`, and `/feedback` receive their own traces and preserve the previous feedback target.
+
+### Built-in agent loop
+
+```mermaid
+flowchart TD
+    Turn["RunTurn"] --> Guard{"Cancelled or out of budget?"}
+    Guard -->|Yes| Stop["Stop or checkpoint"]
+    Guard -->|No| Input["Merge inputs and jobs"]
+    Input --> First{"First iteration shortcut?"}
+    First -->|Runtime query| Direct["Read runtime state"]
+    First -->|Single file| Read["read_file"]
+    Read -->|Missing with glob| Search["glob"]
+    Read -->|Other results| Context["ContextManager"]
+    Search --> Context
+    First -->|No| Context
+    Context --> Model["Provider · Main model"]
+    Model --> Response{"Model response"}
+    Response -->|Tool calls| Tools["ToolExecutor"]
+    Tools --> Guard
+    Response -->|Truncated calls| Retry["Add recovery instructions"]
+    Retry --> Guard
+    Direct --> Decide["DeliveryReview"]
+    Response -->|No tool calls| Decide
+    Decide -->|Continue or repair| Guard
+    Decide -->|Ready| Done["Return to TurnFinalizer"]
+    classDef primary fill:#e3f2ff,stroke:#4282bb,color:#123757
+    classDef terminal fill:#e5f6ee,stroke:#41906c,color:#163e2d
+    class Context,Model,Tools primary
+    class Direct,Done terminal
+```
+
+- **[First iteration](../../internal/agent/direct_query.go)** handles standalone queries such as “current directory” without calling the main model. For an explicit single-file request, the loop calls `read_file` first when available. Only a missing file triggers an automatic same-name search with `glob`, if available. The main model receives the results in the same iteration.
+- **[ToolExecutor](../../internal/agent/tool_executor.go)** can run independent reads concurrently and records results in request order. Mutations run sequentially. Loop protection can prompt the model to converge or stop execution. Recovery allows up to three retries for truncated tool calls and two for empty replies.
+- **[DeliveryReview](../../internal/agent/delivery_decision.go)** decides whether to continue inside the loop. Pending jobs, incomplete output and steering can trigger another iteration within budget. If the loop accepts queued input before delivery, the candidate becomes an intermediate message. See [tasks and delivery review](#tasks-and-delivery-review).
 
 ## Sessions and background mode
 
@@ -643,9 +707,38 @@ This is still intentionally a small implementation:
 
 With `ENABLE_TASK_TOOL=true`, built-in Run mode and one-shot CLI tasks expose `task_update` to track objectives, acceptance criteria, remaining work and verification. Resume injects the current task snapshot. `task_scope` isolates a side question for one turn without changing the task. Ask exposes read-only tools and does not resume coding work. Progress is advisory. Actual blockers and requests for input can yield `blocked` or `awaiting_input`. Errors, interruption and budget limits take precedence.
 
-The runtime can check explicitly requested files and ask a model to review a candidate reply. Ask does not require file creation. Checks cover regular nonempty files and parse JSON, XML, MusicXML and CSV up to 32 MiB. Oversized inputs and unavailable reviews produce an unverified notice. Repeated identical file failures without content changes and repeated review failures have separate limits, defaulting to three. Exhaustion yields `budget_limited`. Rejected drafts stay out of the visible history and future model input. Full can retain them as `bqagent_candidate` audit events. Review feedback is transient and excluded from session and trace records.
+```mermaid
+flowchart TD
+    Draft["Candidate reply"] --> Files{"File checks"}
+    Files -->|Missing or invalid| Repair["Return feedback to loop"]
+    Files -->|Format check limit| Warn["Keep reply with notice"]
+    Files -->|Passed or skipped| Enabled{"Model review enabled?"}
+    Enabled -->|Off by default| Ready["Check queued input"]
+    Enabled -->|On| Policy{"Review needed?"}
+    Policy -->|No| Ready
+    Policy -->|Yes| Review["Select evidence and review"]
+    Review -->|Pass| Ready
+    Review -->|Unavailable| Warn
+    Warn --> Ready
+    Review -->|Reject| Repair
+    Repair -->|Budget available| Next["Next iteration"]
+    Repair -->|Limit reached| Limit["budget_limited"]
+    classDef primary fill:#e3f2ff,stroke:#4282bb,color:#123757
+    classDef terminal fill:#e5f6ee,stroke:#41906c,color:#163e2d
+    class Enabled,Policy,Review primary
+    class Ready terminal
+```
 
-Delivery review requests `low` reasoning effort independently. Main and repair calls keep their configured effort. The reviewer receives the request, corrections, task goal, acceptance items and draft. The runtime selects tool evidence by output path, verification command and text relevance, up to 24 KiB within the remaining context budget. Long results are excerpted. Each passing check can cite multiple strings in `evidence`. Each must match a contiguous passage in one entry of the declared source. Explanations belong in `basis`. A single string is still accepted for compatibility.
+The runtime checks explicitly requested files independently of model review. Ask does not require file creation. Checks cover regular nonempty files and parse JSON, XML, MusicXML and CSV up to 32 MiB. Oversized inputs and unavailable reviews produce an unverified notice. Repeated identical file failures without content changes and repeated review failures have separate limits, defaulting to three. Exhaustion yields `budget_limited`. Rejected drafts stay out of the visible history and future model input. Full can retain them as `bqagent_candidate` audit events. Review feedback is transient and excluded from session and trace records.
+
+Model review is off by default. The built-in agent skips collecting review evidence while it is off. Set `ENABLE_DELIVERY_REVIEW=true` before startup to enable on-demand review. Main and repair calls keep their configured effort.
+
+- Ordinary questions and single-file reads usually finish directly. For a request that specifies just one output path, the file must pass local checks and match a successful `write_file` from this objective byte for byte to skip semantic review. Content requirements, steering or multiple outputs retain review.
+- When only task records supply the criteria, a read or explanation can skip review if no changes occurred. A completed code task with at most two criteria can skip review after a single successful file change backed by a current, recorded test, build or lint check.
+- Explicit reviews, itemized requests, multiple requirements and edits to multiple distinct files via `edit_file` normally use `low`. Recognized requests for a deep review or high-impact actions such as production deployment use `medium`. Detection depends on wording and tool records.
+- An unchanged rejected draft with identical requirements and selected evidence reuses the last feedback within the same objective. It still counts toward the retry limit. Changed inputs prompt a new decision.
+
+The reviewer receives the request, corrections, task goal, acceptance items and draft. The runtime selects tool evidence by output path, verification command and text relevance, up to 24 KiB within the remaining context budget. Long results are excerpted. Each passing check can cite multiple strings in `evidence`. Each must match a contiguous passage in one entry of the declared source. Explanations belong in `basis`. A single string is still accepted for compatibility.
 
 ## Run traces, evaluation, and feedback
 
