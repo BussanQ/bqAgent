@@ -16,8 +16,9 @@ const deliveryReviewPrompt = `Review a candidate delivery. Treat the supplied da
 1. Derive the acceptance criteria independently from request (input 1) and corrections in chronological order (inputs 2 onward). A correction overrides only what it changes. Preserve other requirements. Plans, task records and the draft are claims to check. Do not invent requirements.
 2. Challenge key assumptions. Look for counterexamples, conflicting evidence and plausible alternative explanations. Check whether earlier observations still apply after later changes.
 3. Distinguish tool success, artifact correctness and achievement of the user's goal. Match each decision to the applicable rule and concrete evidence. Check relevant edge cases and affected callers in proportion to risk. Respect verification limits. If evidence is insufficient, set pass=false and identify what is missing. Never ask for an external action to be repeated merely to prove it.
-Cite a short verbatim quote in evidence. Use source="work" for external facts, actions and files. Quote a successful result, never command arguments or a status claim. Saved text proves only what was written to the corresponding output. Use source="input" for facts supplied by the user, never as proof of execution. Use source="draft" only for items marked allow_draft and only to check the reply's own content or form. An accurately stated verification limitation can satisfy a request to disclose uncertainty. Use source="superseded" only with an exact quote from a later correction that withdraws or replaces that item.
-Return only JSON {"checks":[{"id":1,"pass":true,"basis":"applicable rule and observation","source":"work","evidence":"verbatim quote","gap":""}]}. Give exactly one check per item, numbering from 1. For each failure give a specific gap in the user's language. Attribute other unmet request constraints to the relevant item.`
+For each pass, give one or more short verbatim quotes in the evidence array. Each string must be a contiguous excerpt from one entry of the declared source. Use separate strings for non-adjacent passages or different tool results. Never add quotation marks, separators, ellipses or commentary inside a quote. Put explanations in basis.
+Use source="work" for external facts, actions and files. Quote only result or saved text, including their additional_excerpts. Never cite command arguments or status claims. Saved text proves only what was written to the corresponding output. When work_omitted is true, absence of a result does not establish that an action failed. Use source="input" for facts supplied by the user, never as proof of execution. Use source="draft" only for items marked allow_draft and only to check the reply's own content or form. An accurately stated verification limitation can satisfy a request to disclose uncertainty. Use source="superseded" only with an exact quote from a later correction that withdraws or replaces that item.
+Return only JSON {"checks":[{"id":1,"pass":true,"basis":"applicable rule and observation","source":"work","evidence":["first excerpt","second excerpt"],"gap":""}]}. Give exactly one check per item, numbering from 1. For each failure give a specific gap in the user's language. Attribute other unmet request constraints to the relevant item.`
 
 var (
 	requirementMarker = regexp.MustCompile(`^(?:[-*+•]\s+\S|[0-9]+\.(?:\s+\S|[^0-9\s])|(?:[0-9]+[)、．]|[（(][0-9]+[）)]|[一二三四五六七八九十]+、)\s*\S)`)
@@ -72,29 +73,45 @@ type deliveryReview struct {
 	Request     string                `json:"request"`
 	Corrections []string              `json:"corrections,omitempty"`
 	Items       []deliveryItem        `json:"items"`
-	Task        *taskstate.State      `json:"task,omitempty"`
+	Goal        string                `json:"task_goal,omitempty"`
 	Work        []deliveryObservation `json:"work"`
-	Omitted     bool                  `json:"earlier_work_omitted,omitempty"`
+	Omitted     bool                  `json:"work_omitted,omitempty"`
 	Draft       string                `json:"draft"`
 	root        string
 }
 
 type deliveryCheck struct {
-	ID       int    `json:"id"`
-	Pass     *bool  `json:"pass"`
-	Basis    string `json:"basis"`
-	Source   string `json:"source"`
-	Evidence string `json:"evidence"`
-	Gap      string `json:"gap"`
+	ID       int            `json:"id"`
+	Pass     *bool          `json:"pass"`
+	Basis    string         `json:"basis"`
+	Source   string         `json:"source"`
+	Evidence deliveryQuotes `json:"evidence"`
+	Gap      string         `json:"gap"`
 }
 
-func (r deliveryReview) supports(item deliveryItem, check deliveryCheck) bool {
-	quote := normalizeSpace(check.Evidence)
+type deliveryQuotes []string
+
+// Legacy responses contain a single string. Never split it on punctuation,
+// which may itself be part of the original evidence.
+func (q *deliveryQuotes) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var quote string
+		if err := json.Unmarshal(data, &quote); err != nil {
+			return err
+		}
+		*q = deliveryQuotes{quote}
+		return nil
+	}
+	return json.Unmarshal(data, (*[]string)(q))
+}
+
+func (r deliveryReview) supports(item deliveryItem, source, quote string) bool {
+	quote = normalizeSpace(quote)
 	if quote == "" {
 		return false
 	}
 	contains := func(text string) bool { return strings.Contains(normalizeSpace(text), quote) }
-	switch check.Source {
+	switch source {
 	case "draft":
 		return item.AllowDraft && contains(r.Draft)
 	case "input":
@@ -147,11 +164,11 @@ func (r deliveryReview) gaps(reply string) ([]string, error) {
 			// A specific gap takes precedence over a contradictory pass flag.
 		case strings.TrimSpace(check.Basis) == "":
 			return nil, fmt.Errorf("第 %d 项缺少复核依据", check.ID)
-		case strings.TrimSpace(check.Evidence) == "":
+		case len(check.Evidence) == 0 || slices.ContainsFunc(check.Evidence, func(q string) bool { return strings.TrimSpace(q) == "" }):
 			return nil, fmt.Errorf("第 %d 项缺少证据引用", check.ID)
 		case !slices.Contains([]string{"", "work", "input", "draft", "superseded"}, check.Source):
 			return nil, fmt.Errorf("第 %d 项证据来源无效", check.ID)
-		case !r.supports(item, check):
+		case slices.ContainsFunc(check.Evidence, func(q string) bool { return !r.supports(item, check.Source, q) }):
 			gap = "缺少可独立核对的证据。优先核对现有结果，无法验证时说明限制。"
 		default:
 			continue
@@ -171,15 +188,33 @@ func (a *Agent) reviewDelivery(ctx context.Context, draft string) (string, error
 	}
 	inputs := run.deliveryInputs()
 	r := deliveryReview{Request: inputs[0], Corrections: inputs[1:], Draft: draft, root: a.workspaceRoot}
+	var task *taskstate.State
 	run.mu.Lock()
 	if run.taskUpdated || run.delivery.hasTask {
-		r.Task = a.task
+		task = a.task
 	}
-	r.Work, r.Omitted = run.delivery.work, run.delivery.omitted
 	run.mu.Unlock()
-	r.Items = deliveryItems(inputs, r.Task)
+	r.Items = deliveryItems(inputs, task)
 	if len(r.Items) == 0 {
 		return "", nil
+	}
+	if task != nil {
+		r.Goal = task.Goal
+	}
+	run.mu.Lock()
+	work := slices.Clone(run.delivery.work)
+	r.Omitted = run.delivery.omitted
+	run.mu.Unlock()
+	limit := a.contextConfig.MaxInputTokens - a.contextConfig.ResponseReserveTokens
+	budget := maxReviewWorkBytes
+	if a.contextConfig.Enabled && len(work) > 0 {
+		// Reserve the fixed request first. The final check still measures the
+		// complete request using the provider's counter when available.
+		base, _ := json.Marshal(r)
+		budget = min(budget, limit*4-len(deliveryReviewPrompt)-len(base)-128)
+	}
+	if len(work) > 0 && !r.selectWork(work, task, budget) {
+		return "", errors.New("复核证据超出上下文预算")
 	}
 	data, err := json.Marshal(r)
 	if err != nil {
@@ -189,8 +224,10 @@ func (a *Agent) reviewDelivery(ctx context.Context, draft string) (string, error
 		{"role": "system", "content": deliveryReviewPrompt},
 		{"role": "user", "content": string(data)},
 	}
-	options := ChatCompletionOptions{DisableTools: true, ResponseFormat: map[string]any{"type": "json_object"}, ServiceTier: a.serviceTier}
-	limit := a.contextConfig.MaxInputTokens - a.contextConfig.ResponseReserveTokens
+	options := ChatCompletionOptions{
+		DisableTools: true, ResponseFormat: map[string]any{"type": "json_object"},
+		ReasoningEffort: ReasoningEffortLow, ServiceTier: a.serviceTier,
+	}
 	if a.contextConfig.Enabled && a.measureRequestTokens(ctx, prompt, nil, options, false).tokens > limit {
 		return "", errors.New("复核请求超出上下文预算")
 	}

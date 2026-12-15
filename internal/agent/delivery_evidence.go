@@ -27,6 +27,9 @@ type deliveryObservation struct {
 	Command string `json:"command,omitempty"`
 	Result  string `json:"result,omitempty"`
 	Saved   string `json:"saved,omitempty"`
+	// Only the review snapshot may carry additional non-contiguous text
+	// from the same result (or saved content for a write).
+	Excerpts []string `json:"additional_excerpts,omitempty"`
 }
 
 func (o deliveryObservation) size() int {
@@ -80,26 +83,28 @@ func (s *runState) deliveryInputs() []string {
 	return append(append([]string(nil), s.delivery.previous...), s.latestUser)
 }
 
-func (r deliveryReview) workSupports(quote, output string) bool {
-	absolute := func(p string) string {
-		if filepath.IsAbs(p) {
-			return filepath.Clean(p)
-		}
-		return filepath.Join(r.root, p)
+func (r deliveryReview) absolute(p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
 	}
+	return filepath.Join(r.root, p)
+}
+
+func (r deliveryReview) workSupports(quote, output string) bool {
+	contains := func(text string) bool { return strings.Contains(normalizeSpace(text), quote) }
 	for _, o := range slices.Backward(r.Work) {
-		if output != "" && o.Path != "" && absolute(o.Path) != absolute(output) {
+		if output != "" && o.Path != "" && r.absolute(o.Path) != r.absolute(output) {
 			continue
 		}
 		if o.Tool == "write_file" || o.Tool == "edit_file" {
 			// A write receipt doesn't establish content. Only the latest
 			// change to this file (or a subsequent read) can attest to it.
 			if output != "" && o.Path != "" {
-				return strings.Contains(normalizeSpace(o.Saved), quote)
+				return contains(o.Saved) || slices.ContainsFunc(o.Excerpts, contains)
 			}
 			continue
 		}
-		if strings.Contains(normalizeSpace(o.Result), quote) {
+		if contains(o.Result) || slices.ContainsFunc(o.Excerpts, contains) {
 			return true
 		}
 	}
