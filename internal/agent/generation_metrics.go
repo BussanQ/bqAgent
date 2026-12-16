@@ -35,10 +35,6 @@ type TurnCacheMetrics struct {
 
 type generationMetricsContextKey struct{}
 
-// Internal streams contribute usage but must not replace the user's answer
-// as the source of latency and speed metrics.
-type internalGenerationKey struct{}
-
 type generationLogKey struct{}
 
 // WithGenerationSpeedLog records the numerator and clock window of each completed
@@ -298,12 +294,8 @@ func (client *generationMetricsClient) CreateChatCompletionStreamWithOptions(ctx
 	// The outermost wrapper owns sampling; native adapters feed reasoning and
 	// tool-argument deltas into it through reportOutputDelta.
 	sampler, ownsSampler := ctx.Value(outputSamplerKey{}).(*streamSampler)
-	internal, _ := ctx.Value(internalGenerationKey{}).(bool)
 	if !ownsSampler || sampler == nil {
-		sampler = &streamSampler{startedAt: client.now(), now: client.now}
-		if !internal {
-			sampler.live = beginLiveSpeed(ctx)
-		}
+		sampler = &streamSampler{startedAt: client.now(), now: client.now, live: beginLiveSpeed(ctx)}
 		ctx = context.WithValue(ctx, outputSamplerKey{}, sampler)
 		if sampler.live != nil {
 			ctx = context.WithValue(ctx, liveSpeedKey{}, sampler.live)
@@ -350,7 +342,7 @@ func (client *generationMetricsClient) CreateChatCompletionStreamWithOptions(ctx
 	}
 	turnGenerationCollectorFromContext(ctx).recordUsage(message.Usage)
 	finishUsage(message)
-	if internal || !ownsSampler || err != nil || sampler.firstOutputAt().IsZero() {
+	if !ownsSampler || err != nil || sampler.firstOutputAt().IsZero() {
 		return message, err
 	}
 	candidate := sampler.candidate(message)

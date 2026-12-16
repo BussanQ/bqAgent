@@ -6,8 +6,7 @@ import (
 	"bqagent/internal/transcript"
 )
 
-// Only durable recorders need rejected candidates. Never pass reviewer text
-// into a transcript, including when the reviewer is interrupted.
+// Durable recorders can retain drafts rejected by file checks or interrupted before delivery.
 type candidateRecorder interface {
 	RecordCandidate(map[string]any) error
 }
@@ -22,15 +21,12 @@ func (a *Agent) auditCandidate(s *runState, itemID, disposition string, message 
 	return nil
 }
 
-func (a *Agent) recordFinal(s *runState, itemID, replaces string, message map[string]any) error {
+func (a *Agent) recordFinal(s *runState, itemID string, message map[string]any) error {
 	if s != nil {
-		if replaces == "" {
-			replaces = s.rejectedItem
+		if _, ok := a.recorder.(candidateRecorder); ok {
+			message[transcript.DeliveryKey] = map[string]any{"turn_id": s.id, "item_id": itemID, "replaces": s.rejectedItem}
 		}
 		s.rejectedItem = ""
-		if _, ok := a.recorder.(candidateRecorder); ok {
-			message[transcript.DeliveryKey] = map[string]any{"turn_id": s.id, "item_id": itemID, "replaces": replaces}
-		}
 	}
 	return a.recordMessages(message)
 }
@@ -46,7 +42,7 @@ func (a *Agent) finishWithText(ctx context.Context, messages []map[string]any, r
 		state.finalItem = itemID
 	}
 	final := map[string]any{"role": "assistant", "content": reply}
-	if err := a.recordFinal(state, itemID, "", final); err != nil {
+	if err := a.recordFinal(state, itemID, final); err != nil {
 		return "", messages, err
 	}
 	return reply, append(messages, final), nil

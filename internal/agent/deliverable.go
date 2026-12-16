@@ -83,18 +83,10 @@ func outputPathsInClause(clause string) []string {
 	return paths
 }
 
-func requestedOutputPaths(text string) []string {
-	var paths []string
-	for _, output := range deliveryOutputs([]string{text}) {
-		paths = append(paths, output.Output)
-	}
-	return paths
-}
-
 // Apply explicit path changes in order. A formatting correction leaves the
 // original file checks in force. Quoted examples never change the scope.
-func deliveryOutputs(inputs []string) []deliveryItem {
-	var outputs []deliveryItem
+func requestedOutputPaths(inputs ...string) []string {
+	var outputs []string
 	for i, input := range inputs {
 		for _, line := range requestLines(input) {
 			for _, clause := range outputClause.Split(strings.TrimLeft(line, "- *\t"), -1) {
@@ -103,8 +95,8 @@ func deliveryOutputs(inputs []string) []deliveryItem {
 					outputs, clause = amendOutputs(outputs, clause)
 				}
 				for _, path := range outputPathsInClause(clause) {
-					if !slices.ContainsFunc(outputs, func(o deliveryItem) bool { return o.Output == path }) {
-						outputs = append(outputs, deliveryItem{Text: "Output: " + path, Output: path, Input: i + 1})
+					if !slices.Contains(outputs, path) {
+						outputs = append(outputs, path)
 					}
 				}
 			}
@@ -113,14 +105,14 @@ func deliveryOutputs(inputs []string) []deliveryItem {
 	return outputs
 }
 
-func amendOutputs(outputs []deliveryItem, clause string) ([]deliveryItem, string) {
+func amendOutputs(outputs []string, clause string) ([]string, string) {
 	if prefix := cancelOutput.FindString(clause); prefix != "" {
 		rest := strings.TrimSpace(clause[len(prefix):])
 		if rest == "文件" || rest == "文件交付" || rest == "输出文件" {
 			return nil, ""
 		}
 		cancelled := outputPathsInClause("Output: " + rest)
-		return slices.DeleteFunc(outputs, func(o deliveryItem) bool { return slices.Contains(cancelled, o.Output) }), ""
+		return slices.DeleteFunc(outputs, func(path string) bool { return slices.Contains(cancelled, path) }), ""
 	}
 	if len(outputs) == 1 && strings.HasSuffix(strings.ToLower(clause), " instead") && len(outputPathsInClause(clause)) > 0 {
 		return nil, clause
@@ -144,7 +136,7 @@ func amendOutputs(outputs []deliveryItem, clause string) ([]deliveryItem, string
 	original := len(outputs)
 	for _, path := range named {
 		path = strings.Trim(path, "`\"'")
-		outputs = slices.DeleteFunc(outputs, func(o deliveryItem) bool { return o.Output == path })
+		outputs = slices.DeleteFunc(outputs, func(output string) bool { return output == path })
 	}
 	if len(outputs) == original {
 		// A renamed input file is not an additional deliverable.
@@ -155,14 +147,13 @@ func amendOutputs(outputs []deliveryItem, clause string) ([]deliveryItem, string
 
 func (a *Agent) checkRequestedOutputFiles(ctx context.Context) error {
 	state := turnRun(ctx)
-	if state == nil || state.outcome.TaskRelation == turn.SideQuestion || a.workspaceRoot == "" {
+	if a.readOnly || state == nil || state.outcome.TaskRelation == turn.SideQuestion || a.workspaceRoot == "" {
 		return nil
 	}
-	var paths []string
-	for _, item := range deliveryOutputs(state.deliveryInputs()) {
-		paths = append(paths, item.Output)
-	}
-	return checkOutputFiles(ctx, a.workspaceRoot, paths)
+	state.mu.Lock()
+	inputs := append(slices.Clone(state.previousInputs), state.latestUser)
+	state.mu.Unlock()
+	return checkOutputFiles(ctx, a.workspaceRoot, requestedOutputPaths(inputs...))
 }
 
 // Check artifacts at the user's path, never a substitute named in a summary or

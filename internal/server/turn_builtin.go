@@ -57,7 +57,6 @@ func (e *TurnExecutor) runBuiltin(ctx context.Context, groupCoordinator *groupTu
 		Context:                 service.context,
 		BashJobs:                service.bashJobOptions,
 		InvestigationRoundLimit: service.investigationRoundLimit,
-		DeliveryReviewEnabled:   service.deliveryReviewEnabled,
 		Stage:                   options.Stage,
 		ReasoningEffort:         request.ReasoningEffort,
 		Trace:                   e.final.recorder,

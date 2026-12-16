@@ -360,13 +360,6 @@ func TestAcceptUserInputRearmsEvidenceAndQuotes(t *testing.T) {
 	if !run.quotedByUser("also handle the edge case") || run.quotedByUser("edge") {
 		t.Fatal("quote grounding wrong")
 	}
-	run.mu.Lock()
-	run.taskUpdated = true
-	run.mu.Unlock()
-	run.acceptUserInput("again")
-	if run.taskUpdated {
-		t.Fatal("new input must require the saved task to be re-assessed")
-	}
 }
 
 func reassessReply(status string) AssistantMessage {

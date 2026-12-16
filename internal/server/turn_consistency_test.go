@@ -130,52 +130,23 @@ func checkWaitingTurnStop(t *testing.T, request TurnRequest) {
 	}
 }
 
-func rejectedReviewResult(t *testing.T) (*Service, TurnResponse) {
-	t.Helper()
-	c := &taskScriptClient{responses: []agent.AssistantMessage{
-		{Content: "全部达标", Usage: agent.TokenUsage{PromptTokens: 8, CompletionTokens: 2, TotalTokens: 10}},
-		{Content: `{"checks":[{"id":1,"pass":false,"gap":"缺少证据"}]}`, Usage: agent.TokenUsage{PromptTokens: 18, CompletionTokens: 2, TotalTokens: 20}},
+func TestCommitMessageFromDiffUsesSingleModelCall(t *testing.T) {
+	const prompt = "Write a commit message\n- Use a short subject\n- Reply with the message only\n<changes>\ndiff --git a/a.go b/a.go\n@@ -1 +1 @@\n-    old()\n+    newCall()\n</changes>"
+	const reply = "Use the new call"
+	client := &taskScriptClient{responses: []agent.AssistantMessage{
+		{Content: reply, Usage: agent.TokenUsage{PromptTokens: 8, CompletionTokens: 2, TotalTokens: 10}},
 	}}
-	svc := NewService(ServiceOptions{WorkspaceRoot: t.TempDir(), Client: c, SystemPrompt: "test", RunTraceEnabled: true, DeliveryReviewEnabled: true})
-	r, err := svc.HandleTurnWithOptions(context.Background(), TurnRequest{Message: "请逐项审核方案并说明依据"}, TurnOptions{MaxIterations: 1})
-	if err != nil || len(c.messages) != 2 || r.Outcome.Reason != "max_iterations" {
-		t.Fatalf("err=%v requests=%v outcome=%v", err, len(c.messages), r.Outcome)
-	}
-	return svc, r
-}
-
-func TestServiceDeliveryReviewDisabledByDefault(t *testing.T) {
-	client := &taskScriptClient{responses: []agent.AssistantMessage{{Content: "审核结果"}}}
-	svc := NewService(ServiceOptions{WorkspaceRoot: t.TempDir(), Client: client, SystemPrompt: "test"})
-	r, err := svc.HandleTurnWithOptions(t.Context(), TurnRequest{Message: "请逐项审核方案并说明依据"}, TurnOptions{MaxIterations: 1})
-	if err != nil || len(client.messages) != 1 || r.Reply != "审核结果" || r.Outcome.Status != turn.Completed || r.Outcome.Notice != "" {
+	svc := NewService(ServiceOptions{WorkspaceRoot: t.TempDir(), Client: client, SystemPrompt: "test", RunTraceEnabled: true})
+	r, err := svc.HandleTurnWithOptions(t.Context(), TurnRequest{Message: prompt}, TurnOptions{Stream: true})
+	if err != nil || len(client.messages) != 1 || r.Reply != reply || r.Outcome.Status != turn.Completed || r.Outcome.Notice != "" {
 		t.Fatalf("err=%v requests=%d outcome=%+v reply=%q", err, len(client.messages), r.Outcome, r.Reply)
 	}
-}
-
-func TestRegressionRejectedHistory(t *testing.T) {
-	svc, r := rejectedReviewResult(t)
-	h, err := svc.ConversationHistory(r.SessionID, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(h.Messages) == 0 {
-		t.Fatal("no messages")
-	}
-	last := h.Messages[len(h.Messages)-1]
-	if last.Content != r.Reply {
-		t.Errorf("reply=%q last history=%q role=%v", r.Reply, last.Content, last.Role)
-	}
-}
-
-func TestRegressionTraceUsage(t *testing.T) {
-	svc, r := rejectedReviewResult(t)
 	meta, err := svc.traceStore.Load(r.RunID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.Usage.TotalTokens != 30 || meta.ByPurpose["review"].Usage.TotalTokens != 20 || meta.ByPurpose["main"].Usage.TotalTokens != 10 || meta.ByPurpose["review"].Calls != 1 {
-		t.Errorf("main=10 review=20 trace=%d", meta.Usage.TotalTokens)
+	if meta.Usage.TotalTokens != 10 || len(meta.ByPurpose) != 1 || meta.ByPurpose["main"].Calls != 1 {
+		t.Fatalf("unexpected model usage: %+v", meta.ByPurpose)
 	}
 }
 
@@ -198,22 +169,26 @@ func TestRejectedDraftNotRestoredAcrossModes(t *testing.T) {
 				root := t.TempDir()
 				c := &taskScriptClient{responses: []agent.AssistantMessage{
 					{Content: "unproven conclusion"},
-					{Content: `{"checks":[{"id":1,"pass":false,"gap":"review-only-note"},{"id":2,"pass":false,"gap":"missing paragraphs"}]}`},
-					{Content: "中文标题\n\n第一段\n\n第二段"},
-					{Content: `{"checks":[{"id":1,"pass":true,"basis":"标题","source":"draft","evidence":"中文标题"},{"id":2,"pass":true,"basis":"段落","source":"draft","evidence":"第一段 第二段"}]}`},
+					{Content: "Created report.json"},
 				}}
-				svc := NewService(ServiceOptions{Client: c, WorkspaceRoot: root, SessionOptions: &session.Options{TranscriptMode: mode}, SystemPrompt: "test", RunTraceEnabled: true, DeliveryReviewEnabled: true})
+				svc := NewService(ServiceOptions{Client: c, WorkspaceRoot: root, SessionOptions: &session.Options{TranscriptMode: mode}, SystemPrompt: "test", RunTraceEnabled: true})
 				maxIterations := 1
 				if repair {
 					maxIterations = 2
 				}
 				var final turn.Event
-				result, err := svc.HandleTurnWithOptions(t.Context(), TurnRequest{Message: "- 写一个中文标题\n- 正文两个段落"}, TurnOptions{MaxIterations: maxIterations, Stream: true, MessageSink: func(event turn.Event) {
+				result, err := svc.HandleTurnWithOptions(t.Context(), TurnRequest{Message: "Write report.json"}, TurnOptions{MaxIterations: maxIterations, Stream: true, MessageSink: func(event turn.Event) {
+					// Simulate the missing file being supplied before the next attempt.
+					if repair && event.Kind == "message.completed" && event.Phase == "commentary" {
+						if err := os.WriteFile(filepath.Join(root, "report.json"), []byte("{}"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
 					if event.Phase == "final_answer" {
 						final = event
 					}
 				}})
-				if err != nil || final.Text == "" || final.Text != result.Reply || repair != (result.Reply == "中文标题\n\n第一段\n\n第二段") {
+				if err != nil || final.Text == "" || final.Text != result.Reply || repair != (result.Reply == "Created report.json") {
 					t.Fatalf("final=%v result=%+v err=%v", final, result, err)
 				}
 				trace, err := svc.traceStore.Load(result.RunID)
@@ -225,7 +200,7 @@ func TestRejectedDraftNotRestoredAcrossModes(t *testing.T) {
 					t.Fatal(err)
 				}
 				raw, err := os.ReadFile(saved.MessagesPath())
-				if err != nil || strings.Contains(string(raw), "review-only-note") || strings.Contains(string(raw), "unproven conclusion") != (mode == session.TranscriptModeFull) {
+				if err != nil || strings.Contains(string(raw), "unproven conclusion") != (mode == session.TranscriptModeFull) {
 					t.Fatalf("unexpected raw %s %v", raw, err)
 				}
 				rows, err := saved.LoadMessages()
@@ -246,7 +221,7 @@ func TestRejectedDraftNotRestoredAcrossModes(t *testing.T) {
 					t.Fatal(err)
 				}
 				input := fmt.Sprint(nextClient.messages)
-				if !strings.Contains(input, final.Text) || strings.Contains(input, "unproven conclusion") || strings.Contains(input, "review-only-note") {
+				if !strings.Contains(input, final.Text) || strings.Contains(input, "unproven conclusion") {
 					t.Fatal(input)
 				}
 			})
@@ -259,64 +234,6 @@ func TestSubagentResultDistinguishesPatchState(t *testing.T) {
 		text := subagentResult(&subagent.Task{ID: "task", PatchStatus: state, Result: "preserved result", WorktreePath: "work"})
 		if !strings.Contains(text, want) || !strings.Contains(text, "preserved result") || strings.Contains(text, "diff.patch") {
 			t.Fatal(text)
-		}
-	}
-}
-
-type cancelledReviewClient struct {
-	taskScriptClient
-	cancel context.CancelFunc
-}
-
-func (c *cancelledReviewClient) CreateChatCompletionStream(ctx context.Context, _ string, _ []map[string]any, _ []tools.Definition, _ func(string)) (agent.AssistantMessage, error) {
-	if c.cancel != nil {
-		c.cancel()
-		return agent.AssistantMessage{}, ctx.Err()
-	}
-	return agent.AssistantMessage{}, errors.New("private-review-error")
-}
-
-func TestReviewInterruptionAndUnavailabilityAfterReopen(t *testing.T) {
-	for _, mode := range []session.TranscriptMode{session.TranscriptModeCompact, session.TranscriptModeFull} {
-		for _, interrupt := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/cancel=%v", mode, interrupt), func(t *testing.T) {
-				root := t.TempDir()
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				client := &cancelledReviewClient{}
-				client.responses = []agent.AssistantMessage{{Content: "candidate"}}
-				if interrupt {
-					client.cancel = cancel
-				}
-				svc := NewService(ServiceOptions{Client: client, WorkspaceRoot: root, SessionOptions: &session.Options{TranscriptMode: mode}, SystemPrompt: "test", RunTraceEnabled: true, DeliveryReviewEnabled: true})
-				r, err := svc.HandleTurn(ctx, TurnRequest{Message: "请逐项审核并说明依据"})
-				if interrupt {
-					if !errors.Is(err, context.Canceled) || r.Outcome.Status != turn.Interrupted || r.Reply != "" {
-						t.Fatalf("got %+v %v", r, err)
-					}
-				} else if err != nil || r.Reply != "candidate" || r.Outcome.Notice == "" || r.Outcome.Reason != "delivery_review_unavailable" {
-					t.Fatalf("got %+v %v", r, err)
-				}
-				next := NewService(ServiceOptions{WorkspaceRoot: root, SystemPrompt: "test", RunTraceEnabled: true})
-				h, err := next.ConversationHistory(r.SessionID, 0)
-				if err != nil || len(h.Messages) == 0 || (h.Messages[len(h.Messages)-1].Content == "candidate") == interrupt {
-					t.Fatalf("history %+v %v", h, err)
-				}
-				tr, err := next.traceStore.Load(r.RunID)
-				if err != nil || tr.Outcome == nil || tr.Outcome.Status != r.Outcome.Status || tr.FinalSummary != r.Reply {
-					t.Fatal(tr, err)
-				}
-				saved, err := next.store.Open(r.SessionID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, path := range []string{saved.OutputPath(), saved.MessagesPath(), filepath.Join(root, ".agent", "runs", r.RunID, "events.jsonl")} {
-					raw, err := os.ReadFile(path)
-					if err != nil || strings.Contains(string(raw), "private-review-error") {
-						t.Fatalf("review detail leaked into %s or file missing: %v", path, err)
-					}
-				}
-			})
 		}
 	}
 }

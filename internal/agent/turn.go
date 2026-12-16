@@ -27,7 +27,6 @@ type runState struct {
 	items          int
 	finalItem      string
 	rejectedItem   string
-	reviewFailures int
 	fileFailures   int
 	fileFailureKey string
 	outcome        turn.Outcome
@@ -39,10 +38,9 @@ type runState struct {
 
 	mu              sync.Mutex
 	latestUser      string
-	delivery        deliveryScope
+	previousInputs  []string
 	explicitScope   bool
 	inputClock      uint64 // ledger time of the latest user input
-	taskUpdated     bool
 	completionSaved bool
 	completedClock  uint64
 	// recordedClock is the ledger time of the latest saved task_update and
@@ -61,13 +59,10 @@ func (s *runState) acceptUserInput(text string) {
 	}
 	s.mu.Lock()
 	if s.latestUser != "" {
-		s.delivery.previous = append(s.delivery.previous, s.latestUser)
+		s.previousInputs = append(s.previousInputs, s.latestUser)
 	}
-	s.delivery.hasTask = s.delivery.hasTask || s.taskUpdated
 	s.latestUser = text
-	s.reviewFailures = 0
 	s.fileFailures = 0
-	s.taskUpdated = false
 	s.declaration = nil
 	s.mu.Unlock()
 	if !s.explicitScope {

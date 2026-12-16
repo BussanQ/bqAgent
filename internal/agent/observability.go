@@ -64,7 +64,7 @@ func (c *instrumentedClient) CreateChatCompletion(ctx context.Context, model str
 	defer func() {
 		reporter.stop()
 		c.recordModel(ctx, model, startedAt, messages, definitions, ChatCompletionOptions{}, message, err)
-		c.logModelRequest(ctx, "chat", model, false, startedAt, message, err)
+		c.logModelRequest("chat", model, false, startedAt, message, err)
 	}()
 
 	message, err = c.inner.CreateChatCompletion(ctx, model, messages, definitions)
@@ -85,7 +85,7 @@ func (c *instrumentedClient) CreateChatCompletionWithOptions(ctx context.Context
 	defer func() {
 		reporter.stop()
 		c.recordModel(ctx, model, startedAt, messages, definitions, options, message, err)
-		c.logModelRequest(ctx, "chat", model, false, startedAt, message, err)
+		c.logModelRequest("chat", model, false, startedAt, message, err)
 	}()
 
 	if client, ok := c.inner.(chatCompletionOptionsClient); ok {
@@ -111,7 +111,7 @@ func (c *instrumentedClient) CreateChatCompletionStreamWithOptions(ctx context.C
 	defer func() {
 		reporter.stop()
 		c.recordModel(ctx, model, startedAt, messages, definitions, options, message, err)
-		c.logModelRequest(ctx, "chat", model, true, startedAt, message, err)
+		c.logModelRequest("chat", model, true, startedAt, message, err)
 	}()
 	if reporter != nil {
 		reporter.mu.Lock()
@@ -140,7 +140,7 @@ func (c *instrumentedClient) CreateChatCompletionStreamWithOptions(ctx context.C
 	return message, err
 }
 
-func (c *instrumentedClient) logModelRequest(ctx context.Context, requestType, model string, stream bool, startedAt time.Time, message AssistantMessage, err error) {
+func (c *instrumentedClient) logModelRequest(requestType, model string, stream bool, startedAt time.Time, message AssistantMessage, err error) {
 	if c.logWriter == nil {
 		return
 	}
@@ -171,9 +171,7 @@ func (c *instrumentedClient) logModelRequest(ctx context.Context, requestType, m
 		if errors.As(err, &providerErr) {
 			extra += fmt.Sprintf(" error_category=%s", providerErr.Category)
 		}
-		if ctx.Value(modelPurposeKey{}) != "review" {
-			extra += fmt.Sprintf(" error=%q", sanitizeLogValue(err.Error()))
-		}
+		extra += fmt.Sprintf(" error=%q", sanitizeLogValue(err.Error()))
 	}
 
 	fmt.Fprintf(c.logWriter, "[Model] request=%s model=%s stream=%t duration=%s status=%s%s\n", requestType, model, stream, formatDuration(time.Since(startedAt)), status, extra)

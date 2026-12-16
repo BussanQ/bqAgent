@@ -95,7 +95,6 @@ func (a *Agent) installTaskTool() {
 		if run != nil {
 			run.scopeLocked = true
 			run.mu.Lock()
-			run.taskUpdated = true
 			run.completionSaved = next.Status == "completed"
 			run.completedClock = run.ledger.now()
 			run.mu.Unlock()

@@ -140,8 +140,6 @@ type Options struct {
 	ToolEventSink   ToolEventSink
 	Context         ContextConfig
 	Stage           StageConfig
-	// DeliveryReviewEnabled opts into on-demand model review. File checks run independently.
-	DeliveryReviewEnabled bool
 	// InvestigationRoundLimit sets the first convergence budget; subsequent
 	// intervals halve toward a decision reminder. Zero defaults; negative disables.
 	InvestigationRoundLimit int
@@ -181,7 +179,6 @@ type Agent struct {
 	promptUsage             promptUsageBaseline
 	stageConfig             StageConfig
 	investigationRoundLimit int
-	deliveryReviewEnabled   bool
 	bashJobOptions          tools.BashJobOptions
 	reasoningEffort         ReasoningEffort
 	serviceTier             string
@@ -256,7 +253,6 @@ func NewWithOptions(client ChatCompletionClient, model string, options Options) 
 		contextConfig:           contextConfig,
 		stageConfig:             normalizeStageConfig(options.Stage),
 		investigationRoundLimit: investigationRoundLimit(options.InvestigationRoundLimit),
-		deliveryReviewEnabled:   options.DeliveryReviewEnabled,
 		bashJobOptions:          options.BashJobs,
 		reasoningEffort:         options.ReasoningEffort,
 		serviceTier:             options.ServiceTier,

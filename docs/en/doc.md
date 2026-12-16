@@ -262,7 +262,6 @@ CLI, TUI, and WebUI persist the built-in agent's returned working history unchan
 | `SESSION_OUTPUT_MAX_BYTES` | `1048576` | Retained tail of each `output.log`; `0` disables trimming. |
 | `RUN_TRACE_ENABLED` | `false` | Persists `.agent/runs/<run-id>/` traces and enables run feedback APIs. |
 | `ENABLE_TASK_TOOL` | `false` | Enables the `task_update` / `task_scope` persistent task record, task prompts, session restore and TUI/WebUI task progress. When off, these tools are not exposed, saved tasks are not injected, `task.json` is neither read nor written (existing files are left untouched). |
-| `ENABLE_DELIVERY_REVIEW` | `false` | Enables on-demand model review before delivery. File checks run independently. |
 
 Bash commands use a separate process group on Linux/macOS and a Job Object to manage the shell and its descendants on Windows. Windows commands start suspended and only execute after joining the Job Object; failed assignment terminates the command and returns an error. `bash_kill`, cancellation, the maximum runtime, and turn completion reclaim managed processes; normal shell exit also cleans up surviving descendants. Windows cleanup waits up to 5 seconds for the Job Object's processes to exit, with kill-on-close as a fallback when its handle is closed.
 
@@ -574,10 +573,10 @@ flowchart TD
 | Stage | Main components | Responsibilities |
 | --- | --- | --- |
 | Before execution | [ConversationService](../../internal/server/conversation_service.go) and [SessionManager](../../internal/server/session_manager.go) | Pin model configuration, register cancellation, wait for the local queue, and take a cross-process writer lock. Reload the session before resolving the model, permissions, prompt, and history. Ask filters both tool definitions and callable functions. |
-| Execution | [TurnExecutor](../../internal/server/turn_executor.go), [AgentLoop](../../internal/agent/loop.go), and [ExternalAgentBroker](../../internal/extagent/broker_turn.go) | Route commands, built-in work, external agents, and groups. ContextManager budgets the request. Provider accounts for model calls by purpose. ToolExecutor returns results in request order. DeliveryReview can request more work within the remaining budget. |
+| Execution | [TurnExecutor](../../internal/server/turn_executor.go), [AgentLoop](../../internal/agent/loop.go), and [ExternalAgentBroker](../../internal/extagent/broker_turn.go) | Route commands, built-in work, external agents, and groups. ContextManager budgets the request. Provider accounts for model calls by purpose. ToolExecutor returns results in request order. The loop checks requested output files before returning the answer. |
 | Finalization | [TurnFinalizer](../../internal/server/turn_finalizer.go) and [session persistence](../../internal/runtime/session_commit.go) | Preserve the loop’s managed history and separately bound shortcut and external history. Persist the turn outcome, finish any active trace, publish the built-in final answer event, and release the writer lock. |
 
-The diagram follows a regular turn. The service handles `/stop` outside the queue. [Group routing](../../internal/server/turn_group.go) supports direct participant replies and built-in coordination. Only the built-in path enters the loop through [AgentRunner](../../internal/runtime/agent_runner.go). External chats and direct participant replies skip the built-in loop and its delivery review.
+The diagram follows a regular turn. The service handles `/stop` outside the queue. [Group routing](../../internal/server/turn_group.go) supports direct participant replies and built-in coordination. Only the built-in path enters the loop through [AgentRunner](../../internal/runtime/agent_runner.go). External chats and direct participant replies skip the built-in loop.
 
 `completed` applies to the turn. `task_update` tracks task progress across turns. External agents keep their native timelines and group replies retain their speakers. Channels can retry delivery using a saved reply. When tracing is enabled, `/ask`, `/run`, `/model`, `/fast`, and `/feedback` receive their own traces and preserve the previous feedback target.
 
@@ -601,7 +600,7 @@ flowchart TD
     Tools --> Guard
     Response -->|Truncated calls| Retry["Add recovery instructions"]
     Retry --> Guard
-    Direct --> Decide["DeliveryReview"]
+    Direct --> Decide["Check candidate reply"]
     Response -->|No tool calls| Decide
     Decide -->|Continue or repair| Guard
     Decide -->|Ready| Done["Return to TurnFinalizer"]
@@ -613,7 +612,7 @@ flowchart TD
 
 - **[First iteration](../../internal/agent/direct_query.go)** handles standalone queries such as “current directory” without calling the main model. For an explicit single-file request, the loop calls `read_file` first when available. Only a missing file triggers an automatic same-name search with `glob`, if available. The main model receives the results in the same iteration.
 - **[ToolExecutor](../../internal/agent/tool_executor.go)** can run independent reads concurrently and records results in request order. Mutations run sequentially. Loop protection can prompt the model to converge or stop execution. Recovery allows up to three retries for truncated tool calls and two for empty replies.
-- **[DeliveryReview](../../internal/agent/delivery_decision.go)** decides whether to continue inside the loop. Pending jobs, incomplete output and steering can trigger another iteration within budget. If the loop accepts queued input before delivery, the candidate becomes an intermediate message. See [tasks and delivery review](#tasks-and-delivery-review).
+- **[Answer handling](../../internal/agent/delivery_decision.go)** decides whether to continue inside the loop. Pending jobs, incomplete output and steering can trigger another iteration within budget. If the loop accepts queued input before delivery, the candidate becomes an intermediate message. See [tasks and output files](#tasks-and-output-files).
 
 ## Sessions and background mode
 
@@ -703,7 +702,7 @@ This is still intentionally a small implementation:
 - MCP support is client-side and Streamable-HTTP-only (no stdio/SSE transports, no MCP server mode)
 - no vector memory
 
-## Tasks and delivery review
+## Tasks and output files
 
 With `ENABLE_TASK_TOOL=true`, built-in Run mode and one-shot CLI tasks expose `task_update` to track objectives, acceptance criteria, remaining work and verification. Resume injects the current task snapshot. `task_scope` isolates a side question for one turn without changing the task. Ask exposes read-only tools and does not resume coding work. Progress is advisory. Actual blockers and requests for input can yield `blocked` or `awaiting_input`. Errors, interruption and budget limits take precedence.
 
@@ -712,39 +711,23 @@ flowchart TD
     Draft["Candidate reply"] --> Files{"File checks"}
     Files -->|Missing or invalid| Repair["Return feedback to loop"]
     Files -->|Format check limit| Warn["Keep reply with notice"]
-    Files -->|Passed or skipped| Enabled{"Model review enabled?"}
-    Enabled -->|Off by default| Ready["Check queued input"]
-    Enabled -->|On| Policy{"Review needed?"}
-    Policy -->|No| Ready
-    Policy -->|Yes| Review["Select evidence and review"]
-    Review -->|Pass| Ready
-    Review -->|Unavailable| Warn
+    Files -->|Passed or skipped| Ready["Check queued input"]
     Warn --> Ready
-    Review -->|Reject| Repair
     Repair -->|Budget available| Next["Next iteration"]
     Repair -->|Limit reached| Limit["budget_limited"]
     classDef primary fill:#e3f2ff,stroke:#4282bb,color:#123757
     classDef terminal fill:#e5f6ee,stroke:#41906c,color:#163e2d
-    class Enabled,Policy,Review primary
+    class Files primary
     class Ready terminal
 ```
 
-The runtime checks explicitly requested files independently of model review. Ask does not require file creation. Checks cover regular nonempty files and parse JSON, XML, MusicXML and CSV up to 32 MiB. Oversized inputs and unavailable reviews produce an unverified notice. Repeated identical file failures without content changes and repeated review failures have separate limits, defaulting to three. Exhaustion yields `budget_limited`. Rejected drafts stay out of the visible history and future model input. Full can retain them as `bqagent_candidate` audit events. Review feedback is transient and excluded from session and trace records.
-
-Model review is off by default. The built-in agent skips collecting review evidence while it is off. Set `ENABLE_DELIVERY_REVIEW=true` before startup to enable on-demand review. Main and repair calls keep their configured effort.
-
-- Ordinary questions and single-file reads usually finish directly. For a request that specifies just one output path, the file must pass local checks and match a successful `write_file` from this objective byte for byte to skip semantic review. Content requirements, steering or multiple outputs retain review.
-- When only task records supply the criteria, a read or explanation can skip review if no changes occurred. A completed code task with at most two criteria can skip review after a single successful file change backed by a current, recorded test, build or lint check.
-- Explicit reviews, itemized requests, multiple requirements and edits to multiple distinct files via `edit_file` normally use `low`. Recognized requests for a deep review or high-impact actions such as production deployment use `medium`. Detection depends on wording and tool records.
-- An unchanged rejected draft with identical requirements and selected evidence reuses the last feedback within the same objective. It still counts toward the retry limit. Changed inputs prompt a new decision.
-
-The reviewer receives the request, corrections, task goal, acceptance items and draft. The runtime selects tool evidence by output path, verification command and text relevance, up to 24 KiB within the remaining context budget. Long results are excerpted. Each passing check can cite multiple strings in `evidence`. Each must match a contiguous passage in one entry of the declared source. Explanations belong in `basis`. A single string is still accepted for compatibility.
+Before publishing a reply, the runtime checks that each requested output is a regular, nonempty file. Ask mode skips file creation checks. The runtime parses JSON, XML, MusicXML and CSV files up to 32 MiB and flags larger files as unverified. Three identical failures on unchanged content trigger `budget_limited` by default. Rejected drafts stay out of visible history and future model input. Full mode can retain them as `bqagent_candidate` audit events.
 
 ## Run traces, evaluation, and feedback
 
 Run tracing is disabled by default and can be enabled through the [environment variables](#environment-variables) configuration. Enabled runs persist a structured trace under `.agent/runs/<run-id>/`, including model/context versions, token usage, tool summaries, timings, errors, artifacts, verifier results, and feedback. When disabled, responses omit `run_id` and the run trace/feedback endpoints are unavailable.
 
-`usage` includes all model calls. `usage_by_purpose` separates `main`, `review`, `summary` and `checkpoint` with calls, tokens, retries, duration and estimated counts. UI generation speed covers the reply. Estimates may differ from provider bills. CLI and service traces use the session turn outcome. For compatibility a CLI turn without a runtime error may exit zero even at a budget limit. Check the recorded outcome or session status.
+`usage` includes all model calls. `usage_by_purpose` separates `main`, `summary` and `checkpoint` with calls, tokens, retries, duration and estimated counts. UI generation speed covers the reply. Estimates may differ from provider bills. CLI and service traces use the session turn outcome. For compatibility a CLI turn without a runtime error may exit zero even at a budget limit. Check the recorded outcome or session status.
 
 The report labels each result by `source`. `evidence.turns` keeps per-turn model usage, including setup turns in resume scenarios. Of 28 tasks, 12 `text_fixture` cases check fixed text and 16 `offline_agent` cases drive a local agent with scripted model responses. Structured verifiers require tool events, files, Git differences, restored state, memory, skills or channel evidence. Resume fixtures reopen sessions with a shortened context or a saved checkpoint. HTTP runs in memory. QQ and WeChat use local delivery sinks and state stores. File comparison requires Git. `live` uses the same verifier interface with real model calls that can incur charges. The invalid-argument and unknown-tool fixtures inject a failed first call and let the model recover. Live verification allows additional tool calls while checking the required order. Replay requires an exact sequence.
 

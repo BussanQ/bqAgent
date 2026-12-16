@@ -56,7 +56,7 @@ type AgentLoop struct {
 	provider       Provider
 	context        ContextManager
 	tools          ToolExecutor
-	review         DeliveryReview
+	emptyFinals    int
 }
 
 type iterationResult struct {
@@ -153,7 +153,6 @@ func (loop *AgentLoop) beforeIteration(ctx context.Context, messages []map[strin
 	if loop.inputs != nil {
 		pending := loop.inputs.TakeSteering()
 		if len(pending) > 0 {
-			loop.review.tail = nil
 			loop.guard.investigation.reset()
 		}
 		var err error
@@ -186,11 +185,11 @@ func (loop *AgentLoop) step(ctx, explorationCtx context.Context, messages []map[
 		a.writeStageProgress(selectModelProgressMessage(modelProgressMessages))
 	}
 
-	request, history, err := loop.context.prepare(explorationCtx, messages, loop.guard, loop.review.tail)
+	request, err := loop.context.prepare(explorationCtx, messages, loop.guard)
 	if err != nil {
 		return endIteration("", messages, err)
 	}
-	loop.review.tail = nil
+	history := request.messages
 	state := turnRun(ctx)
 	itemID := state.newItem()
 	message, partial, requestErr := loop.provider.complete(ctx, explorationCtx, state, itemID, request)
@@ -211,7 +210,6 @@ func (loop *AgentLoop) step(ctx, explorationCtx context.Context, messages []map[
 
 	requestMessage := message.RequestMessage()
 	// Final candidates remain private until the delivery checks have settled.
-	// A crash during review must never turn a draft into the last accepted reply.
 	continuation := ""
 	if len(message.ToolCalls) == 0 && !truncatedToolBatch {
 		continuation = a.continuationReason(ctx, message)
@@ -242,10 +240,10 @@ func (loop *AgentLoop) step(ctx, explorationCtx context.Context, messages []map[
 	}
 	loop.truncatedTools = 0
 	if len(message.ToolCalls) == 0 {
-		return loop.review.consider(ctx, explorationCtx, loop, history, answerCandidate{message: message, row: requestMessage, id: itemID, pending: candidate, continuation: continuation})
+		return loop.considerAnswer(ctx, explorationCtx, history, answerCandidate{message: message, row: requestMessage, id: itemID, pending: candidate, continuation: continuation})
 	}
 	state.emit(itemID, "message.completed", "commentary", contentText(message.Content))
-	loop.review.emptyFinals = 0
+	loop.emptyFinals = 0
 	return loop.tools.execute(ctx, explorationCtx, loop.iteration, history, message.ToolCalls, recoveredToolCalls)
 }
 

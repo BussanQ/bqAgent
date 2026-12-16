@@ -61,15 +61,14 @@ func TestTurnChecksRequestedMusicXMLBeforeCompletion(t *testing.T) {
 		call("empty", ""), {Content: "Done."},
 		call("malformed", "<score-partwise>"), {Content: "Done."},
 		call("valid", `<score-partwise><part id="P1"><measure number="1"><note><rest/></note></measure></part></score-partwise>`), {Content: "Done: score.musicxml."},
-		{Content: `{"checks":[{"id":1,"pass":true,"basis":"The saved score includes the transcribed rest.","evidence":"<note><rest/></note>"}]}`},
 	}}
-	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, WorkspaceRoot: workspace, Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
+	app := NewWithOptions(client, "test", Options{WorkspaceRoot: workspace, Context: ContextConfig{Enabled: false}, Functions: map[string]tools.Function{
 		"write_file": func(_ context.Context, args map[string]any) (string, error) {
 			return "saved", os.WriteFile(path, []byte(args["content"].(string)), 0600)
 		},
 	}})
 	result, err := app.RunTurn(context.Background(), []map[string]any{{"role": "user", "content": fmt.Sprintf("Save the transcription to `%s`.", path)}}, 10)
-	if err != nil || result.Outcome.Status != turn.Completed || result.Reply != "Done: score.musicxml." || len(client.messages) != 8 {
+	if err != nil || result.Outcome.Status != turn.Completed || result.Reply != "Done: score.musicxml." || len(client.messages) != 7 {
 		t.Fatalf("outcome=%+v reply=%q requests=%d err=%v", result.Outcome, result.Reply, len(client.messages), err)
 	}
 	for i, want := range map[int]string{1: "交付文件检查未通过", 3: "file is empty", 5: "invalid XML"} {
@@ -107,10 +106,7 @@ func TestRequestedOutputsFollowSteering(t *testing.T) {
 		{[]string{"Write a.json", "Save to b.json instead"}, []string{"b.json"}},
 		{[]string{"Write a.json", "> 不要生成 a.json\n~~~\n改为输出 b.json\n~~~"}, []string{"a.json"}},
 	} {
-		var got []string
-		for _, item := range deliveryOutputs(tc.inputs) {
-			got = append(got, item.Output)
-		}
+		got := requestedOutputPaths(tc.inputs...)
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%v: got %v, want %v", tc.inputs, got, tc.want)
 		}

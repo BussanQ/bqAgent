@@ -1,7 +1,6 @@
 package trace
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,26 +78,18 @@ func TestRecorderPersistsModelRecoveryMetadata(t *testing.T) {
 	}
 }
 
-func TestTracePurposeCountersAndPrivateReviewError(t *testing.T) {
+func TestTracePurposeCounters(t *testing.T) {
 	root := t.TempDir()
 	store := NewStore(root)
 	r, err := store.Create("s", "turn", "", "agent", "model", "prompt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, purpose := range []string{"main", "summary", "checkpoint", "review"} {
-		var failure error
-		if purpose == "review" {
-			failure = errors.New("private-review-note")
-		}
-		r.ModelCallWithMetadata(purpose, TokenUsage{TotalTokens: 10 + i, Estimated: i == 1}, time.Duration(5+i)*time.Millisecond, failure, ModelCallMetadata{Purpose: purpose, RetryCount: i})
+	for i, purpose := range []string{"main", "summary", "checkpoint"} {
+		r.ModelCallWithMetadata(purpose, TokenUsage{TotalTokens: 10 + i, Estimated: i == 1}, time.Duration(5+i)*time.Millisecond, nil, ModelCallMetadata{Purpose: purpose, RetryCount: i})
 	}
 	tr, err := store.Load(r.RunID())
-	if err != nil || tr.Usage.TotalTokens != 46 || !tr.Usage.Estimated || tr.RetryCount != 6 || tr.ContextVersion != "main" || len(tr.ByPurpose) != 4 || tr.ByPurpose["summary"].EstimatedCalls != 1 || tr.ByPurpose["checkpoint"].DurationMS != 7 || tr.ByPurpose["review"].RetryCount != 3 {
+	if err != nil || tr.Usage.TotalTokens != 33 || !tr.Usage.Estimated || tr.RetryCount != 3 || tr.ContextVersion != "main" || len(tr.ByPurpose) != 3 || tr.ByPurpose["summary"].EstimatedCalls != 1 || tr.ByPurpose["checkpoint"].DurationMS != 7 || tr.ByPurpose["checkpoint"].RetryCount != 2 {
 		t.Fatalf("%+v %v", tr, err)
-	}
-	data, err := os.ReadFile(filepath.Join(root, ".agent", "runs", r.RunID(), "events.jsonl"))
-	if err != nil || strings.Contains(string(data), "private-review-note") || !strings.Contains(string(data), "error_category") {
-		t.Fatalf("%s %v", data, err)
 	}
 }

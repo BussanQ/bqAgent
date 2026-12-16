@@ -58,7 +58,7 @@ func (loop *AgentLoop) answerRuntimeQuery(ctx, explorationCtx context.Context, h
 	}
 	// Use normal delivery to preserve queued input, final events and persistence.
 	message := AssistantMessage{Content: reply, Phase: "final_answer"}
-	result := loop.review.consider(ctx, explorationCtx, loop, history, answerCandidate{
+	result := loop.considerAnswer(ctx, explorationCtx, history, answerCandidate{
 		message: message, row: message.RequestMessage(), id: state.newItem(), pending: true,
 	})
 	if result.done && result.err == nil {

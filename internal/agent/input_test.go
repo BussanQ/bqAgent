@@ -88,11 +88,12 @@ func TestInputsQueuedBeforeReplyDoNotConfirmIt(t *testing.T) {
 type inputDuringResponseClient struct {
 	stubClient
 	queue *turn.InputQueue
+	kind  turn.InputKind
 }
 
 func (c *inputDuringResponseClient) CreateChatCompletion(ctx context.Context, model string, messages []map[string]any, defs []tools.Definition) (AssistantMessage, error) {
 	if len(c.messages) == 0 {
-		if err := c.queue.Add(turn.Input{ID: "late", Kind: turn.Steering, Text: "revise before finishing"}); err != nil {
+		if err := c.queue.Add(turn.Input{ID: "late", Kind: c.kind, Text: "revise before finishing"}); err != nil {
 			return AssistantMessage{}, err
 		}
 	}
@@ -105,7 +106,7 @@ func (c *inputDuringResponseClient) CreateChatCompletionWithOptions(ctx context.
 
 func TestTurnAcceptsSteeringDuringFinalResponse(t *testing.T) {
 	q := &turn.InputQueue{}
-	client := &inputDuringResponseClient{queue: q, stubClient: stubClient{responses: []AssistantMessage{{Content: "old answer"}, {Content: "revised answer"}}}}
+	client := &inputDuringResponseClient{queue: q, kind: turn.Steering, stubClient: stubClient{responses: []AssistantMessage{{Content: "old answer"}, {Content: "revised answer"}}}}
 	app := NewWithOptions(client, "test", Options{})
 	result, err := app.RunTurn(turn.WithInputQueue(context.Background(), q), []map[string]any{{"role": "user", "content": "original"}}, 4)
 	if err != nil || result.Reply != "revised answer" || len(client.messages) != 2 {

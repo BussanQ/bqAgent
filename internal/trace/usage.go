@@ -64,9 +64,7 @@ func (r *Recorder) ModelCallWithMetadata(contextHash string, usage TokenUsage, d
 		data["reasoning_downgrade_source"] = metadata.ReasoningDowngradeSource
 	}
 	if err != nil {
-		if metadata.Purpose != "review" {
-			data["error"] = err.Error()
-		}
+		data["error"] = err.Error()
 		data["error_category"] = ClassifyError(err)
 	}
 	_ = r.Event("model_call", data)

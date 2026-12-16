@@ -33,12 +33,10 @@ func (a *Agent) appendTurnInputs(ctx context.Context, messages []map[string]any,
 		messages = append(messages, message)
 		if state := turnRun(ctx); state != nil {
 			if input.Kind == turn.FollowUp {
-				// The preceding objective has finished. Its evidence and
-				// requirements cannot substantiate the next assignment.
+				// A follow-up starts a new set of requested output files.
 				state.mu.Lock()
-				state.delivery = deliveryScope{}
+				state.previousInputs = nil
 				state.latestUser = ""
-				state.taskUpdated = false
 				state.mu.Unlock()
 			}
 			state.acceptUserInput(input.Text)

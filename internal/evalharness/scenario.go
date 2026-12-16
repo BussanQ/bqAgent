@@ -53,7 +53,6 @@ func executeScenario(ctx context.Context, task Task, root string, live *apprunti
 		opts = agent.Options{
 			APIType: rt.APIType, Context: rt.Context, BashJobs: rt.BashJobs,
 			InvestigationRoundLimit: rt.InvestigationRoundLimit,
-			DeliveryReviewEnabled:   rt.DeliveryReviewEnabled,
 			ToolDefinitions:         rt.Catalog.Definitions(), Functions: rt.Catalog.Registry(),
 		}
 	} else {

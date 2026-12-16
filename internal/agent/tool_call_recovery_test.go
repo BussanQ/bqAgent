@@ -476,23 +476,14 @@ type deliveryAuditRecorder struct{ capturingRecorder }
 func (r *deliveryAuditRecorder) RecordCandidate(row map[string]any) error {
 	return r.RecordMessage(row)
 }
-func TestQueuedDuringReviewRecordsOnlyOneDelivery(t *testing.T) {
+
+func TestQueuedBeforeFinalAnswerRecordsOnlyOneDelivery(t *testing.T) {
 	for _, kind := range []turn.InputKind{turn.Steering, turn.FollowUp} {
 		q := &turn.InputQueue{}
 		rec := &deliveryAuditRecorder{}
-		queued := false
-		client := &reviewStreamClient{stubClient: stubClient{responses: []AssistantMessage{{Content: "标题\n甲\n乙"}, {Content: "新标题\n甲\n乙"}}}, review: func(_ context.Context, onChunk func(string)) (AssistantMessage, error) {
-			if !queued {
-				queued = true
-				if err := q.Add(turn.Input{Kind: kind, Text: "修改标题"}); err != nil {
-					return AssistantMessage{}, err
-				}
-			}
-			onChunk(`{"checks":[{"id":1,"pass":true,"basis":"有标题","source":"draft","evidence":"标题"},{"id":2,"pass":true,"basis":"两段","source":"draft","evidence":"甲 乙"}]}`)
-			return AssistantMessage{}, nil
-		}}
-		result, err := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Recorder: rec}).RunTurn(turn.WithInputQueue(t.Context(), q), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 4)
-		if err != nil || !queued || result.Reply != "新标题\n甲\n乙" {
+		client := &inputDuringResponseClient{queue: q, kind: kind, stubClient: stubClient{responses: []AssistantMessage{{Content: "标题\n甲\n乙"}, {Content: "新标题\n甲\n乙"}}}}
+		result, err := NewWithOptions(client, "test", Options{Recorder: rec}).RunTurn(turn.WithInputQueue(t.Context(), q), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 4)
+		if err != nil || len(client.messages) != 2 || result.Reply != "新标题\n甲\n乙" {
 			t.Fatal(kind, result, err)
 		}
 		for _, rows := range [][]map[string]any{result.Messages, rec.recorded} {
@@ -510,39 +501,6 @@ func TestQueuedDuringReviewRecordsOnlyOneDelivery(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestSteeringDiscardsRejectedReviewTail(t *testing.T) {
-	q := &turn.InputQueue{}
-	rec := &deliveryAuditRecorder{}
-	queued := false
-	client := &reviewStreamClient{stubClient: stubClient{responses: []AssistantMessage{{Content: "旧草稿"}, {Content: "新标题\n甲\n乙"}}}, review: func(_ context.Context, emit func(string)) (AssistantMessage, error) {
-		if !queued {
-			queued = true
-			if err := q.Add(turn.Input{Kind: turn.Steering, Text: "改写标题"}); err != nil {
-				return AssistantMessage{}, err
-			}
-			emit(`{"checks":[{"id":1,"pass":false,"gap":"旧意见"},{"id":2,"pass":false,"gap":"缺正文"}]}`)
-		} else {
-			emit(`{"checks":[{"id":1,"pass":true,"basis":"有标题","source":"draft","evidence":"标题"},{"id":2,"pass":true,"basis":"两段","source":"draft","evidence":"甲 乙"}]}`)
-		}
-		return AssistantMessage{}, nil
-	}}
-	app := NewWithOptions(client, "test", Options{DeliveryReviewEnabled: true, Recorder: rec})
-	result, err := app.RunTurn(turn.WithInputQueue(t.Context(), q), []map[string]any{{"role": "user", "content": "- 写一个中文标题\n- 正文两个段落"}}, 4)
-	if err != nil || len(client.messages) != 2 || result.Reply != "新标题\n甲\n乙" {
-		t.Fatal(err, result, client.messages)
-	}
-	next := buildSummaryInput(client.messages[1])
-	if !strings.Contains(next, "改写标题") || strings.Contains(next, "旧草稿") || strings.Contains(next, "旧意见") {
-		t.Fatal(next)
-	}
-	for _, row := range rec.recorded {
-		if row["disposition"] == "rejected" {
-			return
-		}
-	}
-	t.Fatal("missing candidate audit")
 }
 
 func TestCandidateAuditWithoutRunState(t *testing.T) {

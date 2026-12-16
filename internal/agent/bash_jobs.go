@@ -111,9 +111,6 @@ func (a *Agent) deliverFinishedBashJobs(ctx context.Context, messages []map[stri
 			state.mu.Unlock()
 			// Same ledger semantics as an explicit bash_wait.
 			state.observeBashResult(nil, &results[i], results[i].Status != tools.BashJobStatusFailed)
-			if a.deliveryReviewEnabled {
-				state.recordDeliveryObservation("bash", nil, "", &results[i], 4*a.contextConfig.MaxInputTokens)
-			}
 		}
 		execution := toolExecutionState(nil, &results[i])
 		if results[i].Status == tools.BashJobStatusFailed {

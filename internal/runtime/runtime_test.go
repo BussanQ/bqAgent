@@ -242,15 +242,6 @@ func TestConfigFromEnvTaskToolDefaultsOffAndEnablesExplicitly(t *testing.T) {
 	}
 }
 
-func TestConfigFromEnvDeliveryReviewDefaultsOffAndEnablesExplicitly(t *testing.T) {
-	for value, want := range map[string]bool{"": false, "false": false, "garbage": false, "true": true, "1": true} {
-		config := ConfigFromEnv(envMap(map[string]string{"ENABLE_DELIVERY_REVIEW": value}))
-		if config.DeliveryReviewEnabled != want {
-			t.Fatalf("ENABLE_DELIVERY_REVIEW=%q: DeliveryReviewEnabled = %v, want %v", value, config.DeliveryReviewEnabled, want)
-		}
-	}
-}
-
 func TestConfigFromEnvFallsBackOnInvalidContextValues(t *testing.T) {
 	config := ConfigFromEnv(func(key string) string {
 		switch key {

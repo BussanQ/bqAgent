@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 910" width="100%" role="img" aria-labelledby="title desc">
   <title id="title">bqAgent 项目架构总览</title>
-  <desc id="desc">常规请求由 ConversationService 交给 TurnExecutor。SessionManager 取得会话写锁后，内置路径通过 AgentRunner 进入 AgentLoop，群聊可由内置模型协调或由成员直答。内置模型、外部 Agent 和命令共用 TurnFinalizer。内置循环单独检查交付文件，模型复核默认关闭。</desc>
+  <desc id="desc">常规请求由 ConversationService 交给 TurnExecutor。SessionManager 取得会话写锁后，内置路径通过 AgentRunner 进入 AgentLoop，群聊可由内置模型协调或由成员直答。内置模型、外部 Agent 和命令共用 TurnFinalizer。内置循环在发布答复前检查交付文件。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M1 1 9 5 1 9" fill="none" stroke="#53697b" stroke-width="1.5" stroke-linejoin="round"/>
@@ -62,8 +62,8 @@
   <text x="343" y="560">loopGuard</text>
   <text class="note" x="343" y="581">重复检测 · 收敛提示</text>
   <rect class="unit" x="420" y="534" width="266" height="63" rx="7"/>
-  <text x="553" y="560">DeliveryReview</text>
-  <text class="note" x="553" y="581">交付文件检查 · 模型复核默认关闭</text>
+  <text x="553" y="560">considerAnswer</text>
+  <text class="note" x="553" y="581">交付文件检查 · 处理追加输入</text>
   <rect class="entry" x="722" y="401" width="210" height="115" rx="12"/>
   <text class="name" x="827" y="430">ExternalAgentBroker</text>
   <text x="827" y="456">外部单聊 · 群聊成员</text>

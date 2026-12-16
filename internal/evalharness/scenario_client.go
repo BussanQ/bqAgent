@@ -62,14 +62,6 @@ func script(task Task) (*scriptedClient, error) {
 		call("memory", `{"action":"search","query":"project language","limit":"1"}`)
 	}
 	reply(task.ReplayOutput)
-	// Explicit file requests may trigger a separate review after the draft.
-	// The runtime still checks this quote against the actual write evidence.
-	switch task.Fixture {
-	case "file-create":
-		reply(`{"checks":[{"id":1,"pass":true,"basis":"requested text","source":"work","evidence":"hello"}]}`)
-	case "file-edit":
-		reply(`{"checks":[{"id":1,"pass":true,"basis":"requested value","source":"work","evidence":"mode=on"}]}`)
-	}
 	return c, nil
 }
 

@@ -30,7 +30,6 @@ type Config struct {
 	InvestigationRoundLimit          int
 	RunTraceEnabled                  bool
 	TaskToolEnabled                  bool
-	DeliveryReviewEnabled            bool
 	SessionTranscriptMode            session.TranscriptMode
 	SessionOutputMaxBytes            int64
 	BashOutputMaxBytes               int64
@@ -85,7 +84,6 @@ func ConfigFromEnv(getenv func(string) string) Config {
 		InvestigationRoundLimit: investigationRoundLimitFromEnv(getenv("AGENT_INVESTIGATION_ROUND_LIMIT")),
 		RunTraceEnabled:         envBool(getenv("RUN_TRACE_ENABLED"), false),
 		TaskToolEnabled:         envBool(getenv("ENABLE_TASK_TOOL"), false),
-		DeliveryReviewEnabled:   envBool(getenv("ENABLE_DELIVERY_REVIEW"), false),
 		SessionTranscriptMode:   session.NormalizeTranscriptMode(getenv("SESSION_TRANSCRIPT_MODE")),
 		SessionOutputMaxBytes:   envInt64(getenv("SESSION_OUTPUT_MAX_BYTES"), session.DefaultOutputMaxBytes),
 		BashOutputMaxBytes:      envPositiveInt64(getenv("BASH_OUTPUT_MAX_BYTES"), tools.DefaultBashOutputMaxBytes),

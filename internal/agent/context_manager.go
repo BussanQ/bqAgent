@@ -7,8 +7,7 @@ import (
 	"bqagent/internal/tools"
 )
 
-// ContextManager exposes the provider request separately from the resumable
-// history. Temporary review feedback is never written to a checkpoint.
+// ContextManager prepares the model request within the context budget.
 type ContextManager struct{ agent *Agent }
 
 type modelRequest struct {
@@ -17,19 +16,19 @@ type modelRequest struct {
 	options     ChatCompletionOptions
 }
 
-func (m ContextManager) prepare(ctx context.Context, messages []map[string]any, guard *loopGuard, review []map[string]any) (modelRequest, []map[string]any, error) {
+func (m ContextManager) prepare(ctx context.Context, messages []map[string]any, guard *loopGuard) (modelRequest, error) {
 	a := m.agent
 	definitions := guard.filterDefinitions(a.toolDefinitionsForRun())
 	options := ChatCompletionOptions{ReasoningEffort: a.reasoningEffort, ServiceTier: a.serviceTier}
 	options.PromptCache = buildPromptCacheOptions(a.apiType, a.model, a.prompt, definitions, options)
-	request, history, err := a.buildTurnRequest(ctx, messages, definitions, options, review)
+	request, _, err := a.buildRequestMessagesChecked(ctx, messages, definitions, options)
 	if err != nil {
-		return modelRequest{}, messages, err
+		return modelRequest{}, err
 	}
-	if err := a.recordRequestTaskContext(messages, history); err != nil {
-		return modelRequest{}, messages, err
+	if err := a.recordRequestTaskContext(messages, request); err != nil {
+		return modelRequest{}, err
 	}
-	return modelRequest{messages: request, definitions: definitions, options: options}, history, nil
+	return modelRequest{messages: request, definitions: definitions, options: options}, nil
 }
 
 type protectedMessageKey struct{}
@@ -40,38 +39,6 @@ type protectedMessageKey struct{}
 func protectedMessages(ctx context.Context) []map[string]any {
 	messages, _ := ctx.Value(protectedMessageKey{}).([]map[string]any)
 	return messages
-}
-
-// The rejected draft is optional when space is tight. Only the repair
-// request sees the review. Keep it out of history and checkpoints.
-func (a *Agent) buildTurnRequest(ctx context.Context, messages []map[string]any, defs []tools.Definition, opts ChatCompletionOptions, review []map[string]any) (request, history []map[string]any, err error) {
-	// Try the draft only on the uncompressed path. Even a successful
-	// compaction can summarize real history and publish a checkpoint.
-	if len(review) == 2 && a.contextConfig.Enabled {
-		candidate := repairToolHistory(duplicateMessages(messages))
-		if header, state := a.taskContextParts(ctx); header != "" {
-			pending, found := pendingTaskContext(messages, header, state)
-			if !found {
-				pending = map[string]any{"role": "developer", "content": header + state}
-			}
-			if pending != nil {
-				candidate = append(candidate, pending)
-			}
-		}
-		request = append(candidate, review...)
-		m := a.measureRequestTokens(ctx, request, defs, opts, false)
-		if m.tokens < a.contextConfig.CompressionTriggerTokens {
-			a.logContextBudget(ctx, len(messages), len(request), len(request), m, false, false)
-			return request, request[:len(candidate):len(candidate)], nil
-		}
-		review = review[1:]
-	}
-	request, _, err = a.buildRequestMessagesWithTail(ctx, messages, defs, opts, review)
-	if err != nil {
-		return nil, nil, err
-	}
-	n := len(request) - len(review)
-	return request, request[:n:n], nil
 }
 
 // buildRequestMessagesChecked keeps previously sent task context in history so

@@ -58,7 +58,7 @@ func TestFileFailureResetsOnlyForChangedArtifact(t *testing.T) {
 	}
 }
 
-func TestDeliveryReviewDisabledReportsFileCheckLimit(t *testing.T) {
+func TestTurnReportsFileCheckLimit(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "large.json")
 	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
